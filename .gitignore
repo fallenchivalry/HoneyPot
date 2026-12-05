@@ -1,0 +1,12 @@
+build*/
+out/
+.vs/
+.vscode/
+.idea/
+*.o
+*.obj
+*.exe
+*.log
+__pycache__/
+data/traces/*.pcap
+data/traces/*.csv
