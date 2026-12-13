@@ -423,8 +423,7 @@ Trace make_mvp_trace(std::uint32_t seed) {
 Trace make_compare_trace(std::uint32_t seed) {
     TraceBuilder b(seed);
     const Ipv4 server = make_ipv4(10, 0, 0, 1), dns = make_ipv4(10, 0, 0, 53);
-    const TimeUs t0 = kTraceEpochUs;
-    auto at = [t0](unsigned sec) { return t0 + static_cast<TimeUs>(sec) * kUsPerSec; };
+    auto at = [](unsigned sec) { return kTraceEpochUs + static_cast<TimeUs>(sec) * kUsPerSec; };
     for (unsigned i = 0; i < 3; ++i) {  // ordinary users
         const Ipv4 c = make_ipv4(10, 0, 1, 10 + i);
         b.add_dns_client(c, dns, at(1 + 10 * i), "www.example.com");

@@ -354,6 +354,7 @@ HP_TEST(pcap_truncated_files_fail_cleanly) {
         while ((s = r.next(p)) == PcapStatus::OK) ++got;
         const bool on_boundary = n == 24 || n == 24 + 16 + kGoldenLen;  // cut exactly between records
         HP_CHECK(s == (on_boundary ? PcapStatus::END : PcapStatus::TRUNCATED));
+        HP_CHECK_EQ(got, n >= 24 + 16 + kGoldenLen ? 1 : 0);  // only whole records are returned
     }
 }
 
