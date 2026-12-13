@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "engine/engine.h"
 #endif
 #ifdef HP_HAVE_B
+#include "pcap/pcap_source.h"
 #include "wire.h"
 #endif
 #ifdef HP_HAVE_C
@@ -33,7 +35,7 @@ static void print_usage() {
     std::puts(
         "usage: hp_app [--demo | --replay <trace.pcap> | --gateway | --both | --version]\n"
         "  --demo     synthetic scan + benign traffic through the mock pipeline (default)\n"
-        "  --replay   Split B source -> detector            (not wired yet)\n"
+        "  --replay   <trace.pcap>  Split B pcap source -> detector -> JSONL log on stdout\n"
         "  --gateway  Split C gateway with the detector\n"
         "             [--log file] [--config file] [--seconds n]   (Ctrl+C stops it)\n"
         "  --both     replay and gateway together           (not wired yet)\n");
@@ -166,10 +168,17 @@ static int run_gateway(int argc, char** argv) {
     if (!cfg.load(cfg_path)) std::fprintf(stderr, "note: %s not found, using defaults\n", cfg_path.c_str());
     const gw::GatewayConfig gcfg = gw::GatewayConfig::from_config(cfg);
 
-    // SEAM 1 (detector): replace ThresholdDetector with hp::core::Engine once Split A lands.
-    // The gateway only needs an IDetector&. The engine reads the trap ports from the app (it
-    // never reads gw.* keys), so pass gcfg.trap_ports into its config here.
+    // SEAM 1 (detector): Split A's engine when linked, the mock otherwise. The engine never reads
+    // gw.* keys, so the app injects the trap ports (same as --demo and --replay).
+#ifdef HP_HAVE_A
+    core::EngineConfig ecfg = core::EngineConfig::from_config(cfg);
+    ecfg.trap_ports = gcfg.trap_ports;
+    for (const std::string& bad : ecfg.acl_rejected)
+        std::fprintf(stderr, "config: ignoring bad ACL entry '%s'\n", bad.c_str());
+    core::Engine detector(ecfg);
+#else
     ThresholdDetector detector(gcfg.trap_ports, static_cast<std::size_t>(cfg.get_int("core.port_sweep_distinct", 10)));
+#endif
 
     // SEAM 3 (sink): JsonlSink as always. unitbuf flushes after every record so the
     // dashboard sees records as they happen instead of in 4 KB chunks.
@@ -183,7 +192,11 @@ static int run_gateway(int argc, char** argv) {
 
     gw::SystemClock clock;
     gw::Gateway gateway(gcfg, detector, sink, clock);
-    // When the engine's Heartbeat lands: gateway.set_idle_hook([&](TimeUs now) { heartbeat.poll(now); });
+#ifdef HP_HAVE_A
+    // The engine has no sink of its own: write its "stat" records (dashboard counters) once a second.
+    Heartbeat heartbeat(1 * kUsPerSec, [&](TimeUs t) { sink.write(detector.stats_record(t)); });
+    gateway.set_idle_hook([&](TimeUs now) { heartbeat.poll(now); });
+#endif
 
     std::string err;
     if (!gateway.start(err)) {
@@ -203,6 +216,9 @@ static int run_gateway(int argc, char** argv) {
         if (seconds > 0 && clock.now() - started >= static_cast<TimeUs>(seconds) * kUsPerSec) break;
     }
     gateway.stop();
+#ifdef HP_HAVE_A
+    heartbeat.flush(clock.now());
+#endif
 
     const gw::Gateway::Stats& st = gateway.stats();
     std::fprintf(stderr, "\ngateway stopped: %llu connections (%llu real, %llu decoy, %llu dropped), %llu logins captured\n",
@@ -212,6 +228,52 @@ static int run_gateway(int argc, char** argv) {
     return 0;
 }
 #endif
+
+// --replay: Split B's PcapFileSource -> the detector -> the JSONL log (SEAMS 1-3 for a recorded trace).
+// Capture timestamps are the only clock here; do not mix this with gateway mode in one engine.
+static int run_replay(const char* path) {
+#ifndef HP_HAVE_B
+    (void)path;
+    std::fprintf(stderr, "--replay needs Split B (configure with -DHP_BUILD_B=ON).\n");
+    return 2;
+#else
+    Config cfg;
+    cfg.load("config/honeypot.cfg");  // optional; defaults apply if missing
+
+#ifdef HP_HAVE_A
+    core::EngineConfig ecfg = core::EngineConfig::from_config(cfg);
+    ecfg.trap_ports = cfg.get_ports("gw.trap_ports");
+    for (const std::string& bad : ecfg.acl_rejected) std::fprintf(stderr, "config: ignoring bad ACL entry '%s'\n", bad.c_str());
+    core::Engine engine(ecfg);
+    IDetector& detector = engine;
+#else
+    ThresholdDetector mock(cfg.get_ports("gw.trap_ports"),
+                           static_cast<std::size_t>(cfg.get_int("core.port_sweep_distinct", 10)));
+    IDetector& detector = mock;
+#endif
+
+    std::unique_ptr<wire::PcapFileSource> source;
+    std::string err;
+    if (!wire::PcapFileSource::open(path, wire::SourceOptions::from_config(cfg), source, err)) {
+        std::fprintf(stderr, "replay: %s\n", err.c_str());
+        return 1;
+    }
+    JsonlSink sink(std::cout);
+#ifdef HP_HAVE_A
+    Heartbeat heartbeat(1 * kUsPerSec, [&](TimeUs t) { sink.write(engine.stats_record(t)); });
+    const PipelineStats s = run_pipeline(*source, detector, sink, &heartbeat);
+#else
+    const PipelineStats s = run_pipeline(*source, detector, sink);
+#endif
+    std::fprintf(stderr, "replay: %llu events, %llu flagged decisions\n", static_cast<unsigned long long>(s.events),
+                 static_cast<unsigned long long>(s.flagged));
+    if (!source->error().empty()) {  // a truncated or corrupt file still replays what was readable
+        std::fprintf(stderr, "replay: trace ended early: %s\n", source->error().c_str());
+        return 1;
+    }
+    return 0;
+#endif
+}
 
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "--demo";
@@ -228,7 +290,14 @@ int main(int argc, char** argv) {
         return 2;
 #endif
     }
-    if (std::strcmp(mode, "--replay") == 0 || std::strcmp(mode, "--both") == 0) {
+    if (std::strcmp(mode, "--replay") == 0) {
+        if (argc < 3) {
+            std::fprintf(stderr, "--replay needs a trace: hp_app --replay <trace.pcap>\n");
+            return 2;
+        }
+        return run_replay(argv[2]);
+    }
+    if (std::strcmp(mode, "--both") == 0) {
         std::fprintf(stderr, "%s is not wired yet: it needs the real splits (see README, seams).\n", mode);
         return 2;
     }

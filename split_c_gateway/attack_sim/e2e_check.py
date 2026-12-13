@@ -85,7 +85,8 @@ def main():
     with open(cfg, "w") as f:
         f.write("gw.service_ports = %d\ngw.trap_ports = %d, %d\ngw.decoy_http_port = %d\n"
                 "gw.decoy_ftp_port = %d\ngw.real_port = %d\ngw.lure_range = %d-%d\n"
-                "core.port_sweep_distinct = 10\n" % (service, trap1, trap2, http_decoy, ftp_decoy, real, lure, lure + 11))
+                "core.port_sweep_distinct = 10\n"
+                "core.points_sweep = 60\n" % (service, trap1, trap2, http_decoy, ftp_decoy, real, lure, lure + 11))
 
     gw = subprocess.Popen([app, "--gateway", "--config", cfg, "--log", log, "--seconds", "120"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -137,7 +138,7 @@ def main():
         rs = by_src.get(benign, [])
         check(rs and all(r["type"] != "decision" for r in rs) and all(r.get("route", "real") == "real" for r in rs),
               "%s has no decision records and only real routes" % benign)
-    check(all(r["type"] in ("event", "decision", "conn", "decoy") for r in recs), "only known record types in the log")
+    check(all(r["type"] in ("event", "decision", "conn", "decoy", "stat") for r in recs), "only known record types in the log")
 
     print("PASS" if not failures else "FAILED: %d check(s)" % len(failures))
     return 0 if not failures else 1
