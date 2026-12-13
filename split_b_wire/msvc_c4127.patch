@@ -1,0 +1,12 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-12-12 19:24:36.237695213 +0000
++++ b/CMakeLists.txt	2026-12-12 19:24:36.239656136 +0000
+@@ -26,7 +26,7 @@
+     set(_werror OFF)
+   endif()
+   if(MSVC)
+-    target_compile_options(${tgt} PRIVATE /W4 /permissive- /utf-8)
++    target_compile_options(${tgt} PRIVATE /W4 /wd4127 /permissive- /utf-8)
+     if(_werror)
+       target_compile_options(${tgt} PRIVATE /WX)
+     endif()
