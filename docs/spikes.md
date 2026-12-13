@@ -19,7 +19,3 @@ machine. Fall back to a second laptop or a VM as the attacker (and note it in th
 ## Results
 
 Record machine, OS, compiler and any surprises here so the team has one place to look.
-
-### uzair:
-all spike tests were successful
-OS: Fedora Linux

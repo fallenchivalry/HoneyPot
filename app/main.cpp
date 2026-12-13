@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "app/pipeline.h"
@@ -17,6 +18,7 @@
 
 #ifdef HP_HAVE_A
 #include "core.h"
+#include "engine/engine.h"
 #endif
 #ifdef HP_HAVE_B
 #include "wire.h"
@@ -53,9 +55,12 @@ static void print_version() {
 #endif
 }
 
+static Ipv4 scanner_ip() { return make_ipv4(10, 0, 0, 5); }
+static Ipv4 benign_ip() { return make_ipv4(10, 0, 0, 9); }
+
 // Synthetic traffic: one scanner sweeping 20 ports, one benign client.
 static std::vector<Event> demo_events() {
-    const Ipv4 scanner = make_ipv4(10, 0, 0, 5), benign = make_ipv4(10, 0, 0, 9), server = make_ipv4(10, 0, 0, 1);
+    const Ipv4 scanner = scanner_ip(), benign = benign_ip(), server = make_ipv4(10, 0, 0, 1);
     std::vector<Event> evs;
     for (std::uint16_t p = 1; p <= 20; ++p) evs.push_back(make_syn(p * 100000ull, scanner, server, 40000, p));
     for (int i = 0; i < 3; ++i) evs.push_back(make_conn_open(250000ull + i * 1000000ull, benign, server, 50000, 8080));
@@ -63,13 +68,47 @@ static std::vector<Event> demo_events() {
     return evs;
 }
 
+// Passes every call through to the real detector and remembers the strictest action
+// each source received, so the demo can assert on outcomes instead of just "something fired".
+class RecordingDetector : public IDetector {
+public:
+    explicit RecordingDetector(IDetector& inner) : inner_(inner) {}
+    Decision on_event(const Event& e) override {
+        const Decision d = inner_.on_event(e);
+        Action& worst = worst_[e.src.v];  // value-initialised to Action::ALLOW
+        if (d.action > worst) worst = d.action;
+        return d;
+    }
+    void tick(TimeUs now) override { inner_.tick(now); }
+    Action worst(Ipv4 src) const {
+        const auto it = worst_.find(src.v);
+        return it == worst_.end() ? Action::ALLOW : it->second;
+    }
+
+private:
+    IDetector& inner_;
+    std::unordered_map<std::uint32_t, Action> worst_;
+};
+
 static int run_demo() {
     Config cfg;
     cfg.load("config/honeypot.cfg");  // optional; defaults apply if missing
 
-    // SEAM 1 (detector): replace ThresholdDetector with hp::core::Engine once Split A lands.
-    ThresholdDetector detector(cfg.get_ports("gw.trap_ports"),
-                               static_cast<std::size_t>(cfg.get_int("core.port_sweep_distinct", 10)));
+    // SEAM 1 (detector): Split A's engine when linked, the mock otherwise.
+#ifdef HP_HAVE_A
+    // The engine reads only core.* keys, so inject the trap ports that live under gw.*.
+    core::EngineConfig ecfg = core::EngineConfig::from_config(cfg);
+    ecfg.trap_ports = cfg.get_ports("gw.trap_ports");
+    for (const std::string& bad : ecfg.acl_rejected)  // bad CIDR entries are skipped, never fatal
+        std::fprintf(stderr, "config: ignoring bad ACL entry '%s'\n", bad.c_str());
+    core::Engine engine(ecfg);
+    IDetector& inner = engine;
+#else
+    ThresholdDetector mock(cfg.get_ports("gw.trap_ports"),
+                           static_cast<std::size_t>(cfg.get_int("core.port_sweep_distinct", 10)));
+    IDetector& inner = mock;
+#endif
+    RecordingDetector detector(inner);
 
     // SEAM 2 (source): replace ScriptedSource with wire::PcapFileSource for --replay.
     ScriptedSource source(demo_events());
@@ -77,10 +116,26 @@ static int run_demo() {
     // SEAM 3 (sink): JsonlSink is the contract's sink; the dashboard tails this output.
     JsonlSink sink(std::cout);
 
+    // The engine has no sink of its own, so the app writes its "stat" records (the dashboard
+    // counters read them): one per second of event time here, plus a final one at the end.
+    // Gateway mode calls heartbeat.poll(now) from its poll loop instead.
+#ifdef HP_HAVE_A
+    Heartbeat heartbeat(1 * kUsPerSec, [&](TimeUs t) { sink.write(engine.stats_record(t)); });
+    const PipelineStats s = run_pipeline(source, detector, sink, &heartbeat);
+#else
     const PipelineStats s = run_pipeline(source, detector, sink);
+#endif
     std::fprintf(stderr, "demo: %llu events, %llu flagged decisions\n",
                  static_cast<unsigned long long>(s.events), static_cast<unsigned long long>(s.flagged));
-    return s.flagged > 0 ? 0 : 1;  // smoke test: the scanner must be caught
+
+    // Smoke test with teeth: the scanner must end at the decoy, the benign client must never be flagged.
+    const Action scan = detector.worst(scanner_ip());
+    const Action benign = detector.worst(benign_ip());
+    const bool ok = scan >= Action::REDIRECT && benign == Action::ALLOW;
+    if (!ok)
+        std::fprintf(stderr, "demo FAILED: scanner strictest action %d (want >= REDIRECT), benign %d (want ALLOW)\n",
+                     static_cast<int>(scan), static_cast<int>(benign));
+    return ok ? 0 : 1;
 }
 
 #ifdef HP_HAVE_C
