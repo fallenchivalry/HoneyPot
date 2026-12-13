@@ -7,7 +7,7 @@ and tests alone; integration is a few lines in `app/main.cpp`.
 | --- | --- | --- | --- |
 | A: Core (data structures + detection engine) | `split_a_core/` | `hp_core`, namespace `hp::core` | |
 | B: Wire (parsing, pcap, TCP tracking, trace generator) | `split_b_wire/` | `hp_wire`, namespace `hp::wire` | |
-| C: Gateway (redirection, decoys, dashboard, attack sim) | `split_c_gateway/` | `hp_gateway`, namespace `hp::gw` | |
+| C: Gateway (redirection, decoys, dashboard, attack sim) | `split_c_gateway/` | `hp_gateway`, namespace `hp::gw` | UZAIR NADEEM |
 
 Fill in the owners, then see the full plan in the shared doc.
 

@@ -1,8 +1,12 @@
 // Integration point. Each SEAM below is the ONLY edit needed when a split lands.
 #include <algorithm>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include "app/pipeline.h"
@@ -28,7 +32,8 @@ static void print_usage() {
         "usage: hp_app [--demo | --replay <trace.pcap> | --gateway | --both | --version]\n"
         "  --demo     synthetic scan + benign traffic through the mock pipeline (default)\n"
         "  --replay   Split B source -> detector            (not wired yet)\n"
-        "  --gateway  Split C gateway with the detector     (not wired yet)\n"
+        "  --gateway  Split C gateway with the detector\n"
+        "             [--log file] [--config file] [--seconds n]   (Ctrl+C stops it)\n"
         "  --both     replay and gateway together           (not wired yet)\n");
 }
 
@@ -78,6 +83,81 @@ static int run_demo() {
     return s.flagged > 0 ? 0 : 1;  // smoke test: the scanner must be caught
 }
 
+#ifdef HP_HAVE_C
+// ---- gateway mode (Split C) ------------------------------------------------------------------
+// Ctrl+C sets this flag; the loop below checks it. (A signal handler can only reach a global.)
+static volatile std::sig_atomic_t g_stop = 0;
+static void on_signal(int) { g_stop = 1; }
+
+static int run_gateway(int argc, char** argv) {
+    std::string log_path = "data/gateway.jsonl";
+    std::string cfg_path = "config/honeypot.cfg";
+    long seconds = 0;  // 0 = run until Ctrl+C
+    for (int i = 2; i < argc; ++i) {
+        const bool has_value = i + 1 < argc;
+        if (std::strcmp(argv[i], "--log") == 0 && has_value) {
+            log_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--config") == 0 && has_value) {
+            cfg_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--seconds") == 0 && has_value) {
+            seconds = std::atol(argv[++i]);
+        } else {
+            std::fprintf(stderr, "unknown or incomplete option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    Config cfg;
+    if (!cfg.load(cfg_path)) std::fprintf(stderr, "note: %s not found, using defaults\n", cfg_path.c_str());
+    const gw::GatewayConfig gcfg = gw::GatewayConfig::from_config(cfg);
+
+    // SEAM 1 (detector): replace ThresholdDetector with hp::core::Engine once Split A lands.
+    // The gateway only needs an IDetector&. The engine reads the trap ports from the app (it
+    // never reads gw.* keys), so pass gcfg.trap_ports into its config here.
+    ThresholdDetector detector(gcfg.trap_ports, static_cast<std::size_t>(cfg.get_int("core.port_sweep_distinct", 10)));
+
+    // SEAM 3 (sink): JsonlSink as always. unitbuf flushes after every record so the
+    // dashboard sees records as they happen instead of in 4 KB chunks.
+    std::ofstream log_file(log_path, std::ios::app);
+    if (!log_file) {
+        std::fprintf(stderr, "cannot open log file %s (does its folder exist?)\n", log_path.c_str());
+        return 1;
+    }
+    log_file << std::unitbuf;
+    JsonlSink sink(log_file);
+
+    gw::SystemClock clock;
+    gw::Gateway gateway(gcfg, detector, sink, clock);
+    // When the engine's Heartbeat lands: gateway.set_idle_hook([&](TimeUs now) { heartbeat.poll(now); });
+
+    std::string err;
+    if (!gateway.start(err)) {
+        std::fprintf(stderr, "gateway could not start: %s\n", err.c_str());
+        return 1;
+    }
+    if (!err.empty()) std::fprintf(stderr, "warning, skipped ports -> %s\n", err.c_str());
+
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::fprintf(stderr, "gateway running. %s\nlogging to %s  (dashboard: python3 split_c_gateway/dashboard/server.py --log %s)\n",
+                 gateway.summary().c_str(), log_path.c_str(), log_path.c_str());
+
+    const TimeUs started = clock.now();
+    while (!g_stop) {
+        gateway.run_once(200);
+        if (seconds > 0 && clock.now() - started >= static_cast<TimeUs>(seconds) * kUsPerSec) break;
+    }
+    gateway.stop();
+
+    const gw::Gateway::Stats& st = gateway.stats();
+    std::fprintf(stderr, "\ngateway stopped: %llu connections (%llu real, %llu decoy, %llu dropped), %llu logins captured\n",
+                 static_cast<unsigned long long>(st.accepted), static_cast<unsigned long long>(st.to_real),
+                 static_cast<unsigned long long>(st.to_decoy), static_cast<unsigned long long>(st.dropped),
+                 static_cast<unsigned long long>(st.auth_attempts));
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "--demo";
     if (std::strcmp(mode, "--demo") == 0) return run_demo();
@@ -85,8 +165,15 @@ int main(int argc, char** argv) {
         print_version();
         return 0;
     }
-    if (std::strcmp(mode, "--replay") == 0 || std::strcmp(mode, "--gateway") == 0 ||
-        std::strcmp(mode, "--both") == 0) {
+    if (std::strcmp(mode, "--gateway") == 0) {
+#ifdef HP_HAVE_C
+        return run_gateway(argc, argv);
+#else
+        std::fprintf(stderr, "this build has no Split C (configure with -DHP_BUILD_C=ON)\n");
+        return 2;
+#endif
+    }
+    if (std::strcmp(mode, "--replay") == 0 || std::strcmp(mode, "--both") == 0) {
         std::fprintf(stderr, "%s is not wired yet: it needs the real splits (see README, seams).\n", mode);
         return 2;
     }

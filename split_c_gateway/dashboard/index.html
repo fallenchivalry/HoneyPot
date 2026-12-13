@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Honeypot dashboard</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1c2230; --muted:#6a7385; --line:#e1e4ea;
+          --real:#1f8a4c; --decoy:#c4561c; --drop:#b3261e; --watch:#9a7b00; --accent:#2f5fd0; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171d; --card:#1c2029; --text:#e6e9ef; --muted:#8f98ab; --line:#2b3140;
+            --real:#4cc27f; --decoy:#f08a4b; --drop:#ff7b72; --watch:#e3c34d; --accent:#7ea2ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--text); font:14px/1.45 system-ui, sans-serif; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  h2 { font-size:13px; margin:0 0 8px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }
+  #status { color:var(--muted); margin-bottom:12px; }
+  .counters { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:10px; margin-bottom:12px; }
+  .counter, .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .counter b { display:block; font-size:24px; }
+  .counter span { color:var(--muted); font-size:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:12px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  td:nth-child(-n+2) { white-space:nowrap; }
+  td.mono, .mono { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:12px; word-break:break-all; }
+  .tag { display:inline-block; padding:0 6px; border-radius:4px; font-size:12px; border:1px solid currentColor; }
+  .REDIRECT { color:var(--decoy); } .BLOCK { color:var(--drop); } .WATCH { color:var(--watch); }
+  .real { color:var(--real); } .decoy { color:var(--decoy); } .dropped { color:var(--drop); }
+  #feed { max-height:320px; overflow-y:auto; }
+  .row { padding:2px 0; border-bottom:1px solid var(--line); }
+  .empty { color:var(--muted); font-style:italic; }
+  .bar { display:flex; align-items:center; gap:8px; margin:3px 0; }
+  .bar i { display:block; height:10px; background:var(--accent); border-radius:3px; min-width:2px; }
+</style>
+</head>
+<body>
+<h1>Honeypot dashboard</h1>
+<div id="status">connecting...</div>
+
+<div class="counters">
+  <div class="counter"><b id="c-conn">0</b><span>connections</span></div>
+  <div class="counter"><b id="c-real" class="real">0</b><span>to the real service</span></div>
+  <div class="counter"><b id="c-decoy" class="decoy">0</b><span>to a decoy</span></div>
+  <div class="counter"><b id="c-dropped" class="dropped">0</b><span>dropped (blocked)</span></div>
+  <div class="counter"><b id="c-flagged">0</b><span>flagged sources</span></div>
+  <div class="counter"><b id="c-logins">0</b><span>logins captured</span></div>
+</div>
+
+<div class="grid">
+  <div class="card"><h2>Flagged sources (latest decision per source)</h2><div id="flagged"></div></div>
+  <div class="card"><h2>Decoy captures</h2><div id="captures"></div></div>
+  <div class="card"><h2>Why sources were flagged</h2><div id="reasons"></div><div id="stat" class="mono"></div></div>
+  <div class="card"><h2>Live feed</h2><div id="feed"></div></div>
+</div>
+
+<script>
+// Everything that comes from the log (addresses, paths, passwords...) is attacker-controlled,
+// so it is only ever put on the page with textContent, never as HTML.
+const state = { conn: 0, real: 0, decoy: 0, dropped: 0, logins: 0, latest: new Map(), captures: [], stat: null };
+let dirty = false;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function when(t) {
+  // gateway mode logs wall-clock microseconds; a replayed trace uses small trace times
+  if (t > 1e14) return new Date(t / 1000).toLocaleTimeString();
+  return "+" + (t / 1e6).toFixed(2) + "s";
+}
+
+function banLeft(expires) {
+  if (!expires) return "-";
+  if (expires > 1e14) {
+    const s = Math.round(expires / 1e6 - Date.now() / 1000);
+    return s > 0 ? s + " s left" : "over";
+  }
+  return String(expires);
+}
+
+function take(rec) {
+  switch (rec.type) {
+    case "conn":
+      state.conn++;
+      if (rec.route in state) state[rec.route]++;
+      break;
+    case "decision":
+      state.latest.set(rec.src, rec);
+      break;
+    case "decoy":
+      state.captures.unshift(rec);
+      if (state.captures.length > 100) state.captures.pop();
+      if (/pass=|user=/.test(rec.detail || "")) state.logins++;
+      break;
+    case "stat":
+      state.stat = rec;
+      break;
+  }
+  addFeedRow(rec);
+  dirty = true;
+}
+
+function addFeedRow(rec) {
+  const feed = document.getElementById("feed");
+  const row = el("div", "row mono");
+  let text = when(rec.t) + "  " + rec.type;
+  if (rec.type === "event") text += "  " + rec.kind + "  " + rec.src + " -> :" + rec.dport;
+  else if (rec.type === "decision") text += "  " + rec.src + "  " + rec.action + " (" + rec.reason + ")";
+  else if (rec.type === "conn") text += "  " + rec.src + " -> :" + rec.dport + "  " + rec.route + "  " + rec.bytes + " B";
+  else if (rec.type === "decoy") text += "  " + rec.src + "  " + rec.service + "  " + rec.detail;
+  else text += "  " + JSON.stringify(rec);
+  row.textContent = text;
+  if (rec.type === "decision") row.classList.add(rec.action);
+  if (rec.type === "decoy") row.classList.add("decoy");
+  feed.insertBefore(row, feed.firstChild);
+  while (feed.children.length > 150) feed.removeChild(feed.lastChild);
+}
+
+function render() {
+  document.getElementById("c-conn").textContent = state.conn;
+  document.getElementById("c-real").textContent = state.real;
+  document.getElementById("c-decoy").textContent = state.decoy;
+  document.getElementById("c-dropped").textContent = state.dropped;
+  document.getElementById("c-logins").textContent = state.logins;
+
+  // flagged sources
+  const flagged = [...state.latest.values()].filter(d => d.action !== "ALLOW");
+  document.getElementById("c-flagged").textContent = flagged.length;
+  const fbox = document.getElementById("flagged");
+  fbox.textContent = "";
+  if (!flagged.length) fbox.appendChild(el("div", "empty", "nobody flagged yet"));
+  else {
+    const t = el("table");
+    const head = el("tr");
+    ["source", "action", "reason", "score", "ban"].forEach(h => head.appendChild(el("th", "", h)));
+    t.appendChild(head);
+    flagged.sort((a, b) => b.t - a.t).forEach(d => {
+      const r = el("tr");
+      r.appendChild(el("td", "mono", d.src));
+      const a = el("td"); a.appendChild(el("span", "tag " + d.action, d.action)); r.appendChild(a);
+      r.appendChild(el("td", "", d.reason));
+      r.appendChild(el("td", "", String(d.score)));
+      r.appendChild(el("td", "", banLeft(d.expires)));
+      t.appendChild(r);
+    });
+    fbox.appendChild(t);
+  }
+
+  // captures
+  const cbox = document.getElementById("captures");
+  cbox.textContent = "";
+  if (!state.captures.length) cbox.appendChild(el("div", "empty", "nothing captured yet"));
+  else {
+    const t = el("table");
+    const head = el("tr");
+    ["time", "source", "service", "what they sent"].forEach(h => head.appendChild(el("th", "", h)));
+    t.appendChild(head);
+    state.captures.slice(0, 40).forEach(c => {
+      const r = el("tr");
+      r.appendChild(el("td", "", when(c.t)));
+      r.appendChild(el("td", "mono", c.src));
+      r.appendChild(el("td", "", c.service));
+      r.appendChild(el("td", "mono", c.detail));
+      t.appendChild(r);
+    });
+    cbox.appendChild(t);
+  }
+
+  // reasons: how many sources currently sit on each reason
+  const counts = new Map();
+  flagged.forEach(d => counts.set(d.reason, (counts.get(d.reason) || 0) + 1));
+  const rbox = document.getElementById("reasons");
+  rbox.textContent = "";
+  if (!counts.size) rbox.appendChild(el("div", "empty", "no flagged sources"));
+  const max = Math.max(1, ...counts.values());
+  [...counts.entries()].sort((a, b) => b[1] - a[1]).forEach(([reason, n]) => {
+    const bar = el("div", "bar");
+    bar.appendChild(el("span", "", reason));
+    const i = el("i"); i.style.width = (n / max * 120) + "px"; bar.appendChild(i);
+    bar.appendChild(el("span", "", String(n)));
+    rbox.appendChild(bar);
+  });
+
+  // the engine's own counters, when it writes them
+  const sbox = document.getElementById("stat");
+  sbox.textContent = "";
+  if (state.stat) {
+    const parts = Object.keys(state.stat).filter(k => k !== "t" && k !== "type").map(k => k + "=" + state.stat[k]);
+    sbox.textContent = "engine: " + parts.join("  ");
+  }
+  dirty = false;
+}
+
+setInterval(() => { if (dirty) render(); }, 250);  // redraw at most 4 times a second
+setInterval(() => { if (state.latest.size) dirty = true; }, 1000);  // keep "ban left" ticking
+
+const es = new EventSource("/events");
+es.onopen = () => { document.getElementById("status").textContent = "connected, waiting for traffic"; };
+es.onerror = () => { document.getElementById("status").textContent = "disconnected, retrying..."; };
+es.onmessage = (m) => {
+  let rec;
+  try { rec = JSON.parse(m.data); } catch (e) { return; }
+  document.getElementById("status").textContent = "live, last record at " + when(rec.t);
+  take(rec);
+};
+render();
+</script>
+</body>
+</html>

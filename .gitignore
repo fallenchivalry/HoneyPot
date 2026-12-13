@@ -10,3 +10,4 @@ out/
 __pycache__/
 data/traces/*.pcap
 data/traces/*.csv
+data/*.jsonl
