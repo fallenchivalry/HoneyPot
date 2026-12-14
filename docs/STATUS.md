@@ -23,6 +23,7 @@ reload (A); live capture, pcapng, fragment reassembly, ARP-spoof and DNS-tunnel 
 | --- | --- |
 | Trie ACL precedence | Allowlist always wins; a blocklist match is BLOCK with no strike and no expiry |
 | Sweep moved to a sliding window | Done (LRU list of ports ordered by recency) |
+| Slow sweep (was a stated blind spot: one port every 2 s stayed under 10 ports in 10 s) | Fixed. A second LRU list per source over a long window (`core.slow_sweep_distinct` = 15 distinct ports, `core.slow_sweep_window_s` = 300, `core.points_slow_sweep` = 60) fires `PORT_SWEEP` on its own, so `common/` (contract v1) is unchanged. `EvalTrace` and the explain record carry `slow_ports` and `slow` to tell the two apart; the console shows it as its own rule, SLOW SWEEP. Memory per source is bounded by the port count, not the window. Remaining limit: a scan slower than 15 ports per 5 minutes (one port every 20 s or slower) stays under any finite window; raise the window to move the line. Covered by engine tests, a slow attacker in the `compare` trace (10.0.0.76), and the gateway e2e check |
 | Table-driven policy test | Done: `policy_matrix_states_by_events` in `split_a_core/tests/test_engine.cpp` |
 | Remove the `core.syn_rate_per_window` fallback | Done; the old key is now ignored, and a test pins that |
 | Owners for trap-port injection and `stat` records | `app/main.cpp` does both, in every mode |
@@ -53,8 +54,9 @@ reload (A); live capture, pcapng, fragment reassembly, ARP-spoof and DNS-tunnel 
 | Trace | Immediate SYN mode | Resolved SYN mode |
 | --- | --- | --- |
 | `mvp` (13 labelled sources) | every attack caught, no benign flagged | same |
-| `compare` (18 labelled sources, every attack class) | precision 0.91, recall 1.00, F1 0.95: the benign multi-port client is flagged | precision 1.00, recall 1.00 |
+| `compare` (19 labelled sources, every attack class, now incl. a slow sweep) | precision 0.92, recall 1.00, F1 0.96: the benign multi-port client is flagged | precision 1.00, recall 1.00 |
 | Filtered SYN sweep latency (`compare`) | 0.9 s | 30.9 s (waits for the half-open timeout) |
+| Slow SYN sweep latency (`compare`, one port every 2 s) | 28.0 s (the 15th port) | 28.0 s |
 
 Reproduce with `hp_replay_eval data/traces/compare.pcap data/traces/compare_truth.csv --verify --compare`,
 or the console's Debug, Evaluation tab.

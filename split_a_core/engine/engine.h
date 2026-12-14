@@ -15,7 +15,9 @@
 //   4. decay the score, then run the rules (each adds points when it fires):
 //        TRAP_HIT    any event to a trap port
 //        BAD_FLAGS   hint FIN, NULL_SCAN or XMAS (flag combinations normal TCP never sends)
-//        PORT_SWEEP  >= N distinct destination ports within the sweep window
+//        PORT_SWEEP  >= N distinct destination ports within the sweep window (seconds), or
+//                    >= M distinct ports within the much longer slow-sweep window (minutes):
+//                    the second catches a scanner that spaces its probes out to stay under the first
 //        SYN_RATE    more than N SYN-only packets within the (separate) SYN window
 //   5. map the score to ALLOW / WATCH / REDIRECT / BLOCK; REDIRECT and BLOCK start a ban
 //
@@ -59,6 +61,7 @@ struct EngineStats {
     std::uint64_t decisions[4] = {0, 0, 0, 0};  // indexed by Action
     std::uint64_t redirects_started = 0;
     std::uint64_t brute_force_hits = 0;   // bursts of failed logins (banned or not)
+    std::uint64_t slow_sweep_hits = 0;    // PORT_SWEEP firings from the long window (a subset of the sweeps)
     std::uint64_t ban_extensions = 0;     // REDIRECT bans lengthened by a burst (capped)
     std::uint64_t blocks_started = 0;
     std::uint64_t bans_expired = 0;
@@ -85,6 +88,8 @@ struct EvalTrace {
     std::uint8_t fired = 0;      // bit (1 << Reason) for every rule that fired on this event
     bool probe = false;          // counted toward the port sweep
     std::int32_t ports_in_window = -1;  // distinct probed ports in the sweep window, incl. this one
+    std::int32_t slow_ports_in_window = -1;  // distinct probed ports in the slow-sweep window, incl. this one
+    bool slow_fired = false;             // the PORT_SWEEP that fired came from the slow-sweep window
     std::int32_t syn_in_window = -1;    // SYN-only events in the SYN-rate window, incl. this one
     std::int32_t auth_in_window = -1;   // failed logins in the brute-force window, incl. this one
     std::uint8_t strikes = 0;
@@ -187,8 +192,29 @@ public:
             s.ports.touch(e.dport, e.ts);
             eval_.probe = true;
             eval_.ports_in_window = static_cast<std::int32_t>(s.ports.size());
+
+            // The same bookkeeping over the long window: a scanner that spaces its probes out
+            // (one port every few seconds) never has many ports in the short window, but it still
+            // touches many distinct ports over a few minutes. Same reason (PORT_SWEEP), its own
+            // threshold and points; EvalTrace says which of the two fired.
+            const bool slow_on = cfg_.slow_sweep_distinct > 0;
+            if (slow_on) {
+                while (!s.slow_ports.empty() &&
+                       s.slow_ports.oldest_value() + cfg_.slow_sweep_window_us <= e.ts)
+                    s.slow_ports.pop_oldest();
+                s.slow_ports.touch(e.dport, e.ts);
+                eval_.slow_ports_in_window = static_cast<std::int32_t>(s.slow_ports.size());
+            }
+
             if (s.ports.size() >= cfg_.port_sweep_distinct) {
                 fire(Reason::PORT_SWEEP, cfg_.points_sweep);
+                s.ports.clear();
+                s.slow_ports.clear();  // one offence, counted once
+            } else if (slow_on && s.slow_ports.size() >= cfg_.slow_sweep_distinct) {
+                fire(Reason::PORT_SWEEP, cfg_.points_slow_sweep);
+                eval_.slow_fired = true;
+                ++stats_.slow_sweep_hits;
+                s.slow_ports.clear();
                 s.ports.clear();
             }
         }
@@ -270,6 +296,7 @@ public:
             .num("redirect", s.decisions[static_cast<std::size_t>(Action::REDIRECT)])
             .num("block", s.decisions[static_cast<std::size_t>(Action::BLOCK)])
             .num("brute_force", s.brute_force_hits)
+            .num("slow_sweep", s.slow_sweep_hits)
             .num("ban_extensions", s.ban_extensions)
             .num("bans_expired", s.bans_expired)
             .num("evicted", s.sources_evicted)
@@ -322,6 +349,7 @@ private:
 
     static EngineConfig sanitize(EngineConfig c) {
         c.sweep_window_us = std::max<TimeUs>(c.sweep_window_us, 1);
+        c.slow_sweep_window_us = std::max<TimeUs>(c.slow_sweep_window_us, c.sweep_window_us);  // never shorter
         c.syn_window_us = std::max<TimeUs>(c.syn_window_us, 1);
         c.auth_window_us = std::max<TimeUs>(c.auth_window_us, 1);
         c.port_sweep_distinct = std::max<std::size_t>(c.port_sweep_distinct, 1);

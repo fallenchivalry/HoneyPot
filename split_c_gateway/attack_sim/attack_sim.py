@@ -7,7 +7,8 @@
 Scenarios
     scan    hit the service port and every trap port, fast (a trap hit gets you redirected at once)
     sweep   walk the lure port range one by one (no trap port: only the port-sweep rule can catch it)
-    slow    the same walk, but 2 s apart (tries to stay under a time window)
+    slow    the same walk, but 2 s apart: stays under the 10-ports-in-10-s rule, and is caught by
+            the long-window rule instead (15 distinct ports within 5 minutes, at the 15th port)
     brute   guess FTP passwords against the FTP decoy
     benign  a normal client asking the service for its page; it must never be redirected
     burst   many connections at once from one source (load test)
@@ -177,7 +178,7 @@ def run_sweep(a, cfg, default_delay):
     if not ports:
         sys.exit("no gw.lure_range in the config, nothing to sweep")
     delay = a.delay if a.delay is not None else default_delay
-    print("sweep from %s: %d lure ports, %.2fs apart" % (a.src, len(ports), delay))
+    print("%s from %s: %d lure ports, %.2fs apart" % ("slow sweep" if delay >= 1.5 else "sweep", a.src, len(ports), delay))
     summary(*walk(a.host, ports, a.src, delay))
 
 

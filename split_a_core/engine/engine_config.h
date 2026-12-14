@@ -31,10 +31,13 @@ struct EngineConfig {
     // Each rule has its own window (all stored as microseconds; seconds are
     // converted once, in from_config).
     TimeUs sweep_window_us = 10 * kUsPerSec;  // core.port_sweep_window_s
+    TimeUs slow_sweep_window_us = 300 * kUsPerSec;  // core.slow_sweep_window_s (long window: slow scans)
     TimeUs syn_window_us = 10 * kUsPerSec;    // core.syn_rate_window_s   (default: sweep window)
     TimeUs auth_window_us = 10 * kUsPerSec;   // core.bruteforce_window_s (default: sweep window)
 
     std::size_t port_sweep_distinct = 10;   // core.port_sweep_distinct (>= N distinct ports)
+    std::size_t slow_sweep_distinct = 15;   // core.slow_sweep_distinct (>= N distinct ports in the long window;
+                                            // 0 turns the slow rule off)
     std::size_t syn_rate_max = 50;          // core.syn_rate_max ("more than N" SYNs in the window)
     std::size_t bruteforce_attempts = 5;    // core.bruteforce_attempts (>= N AUTH_ATTEMPTs in the window)
 
@@ -45,6 +48,8 @@ struct EngineConfig {
 
     double points_trap = 60;                // core.points_trap   (one hit alone redirects)
     double points_sweep = 40;               // core.points_sweep
+    double points_slow_sweep = 60;          // core.points_slow_sweep: 15 distinct ports over minutes is deliberate,
+                                            // so one firing alone redirects (the fast sweep needs two at the defaults)
     double points_syn = 40;                 // core.points_syn
     double points_brute = 60;               // core.points_brute: credentials typed into a completed connection
                                             // cannot be spoofed, so one burst alone redirects. Applies to a
@@ -77,11 +82,14 @@ struct EngineConfig {
         // config file written before they existed behaves as it did.
         const long long sweep_s = std::max<long long>(1, c.get_int("core.port_sweep_window_s", 10));
         e.sweep_window_us = static_cast<TimeUs>(sweep_s) * kUsPerSec;
+        e.slow_sweep_window_us = secs(c, "core.slow_sweep_window_s", 300);
         e.syn_window_us = secs(c, "core.syn_rate_window_s", sweep_s);
         e.auth_window_us = secs(c, "core.bruteforce_window_s", sweep_s);
         e.port_sweep_distinct = count(c, "core.port_sweep_distinct", 10);
         // (The old name core.syn_rate_per_window is no longer read: plan open item, removed when
         // the evaluation work started so every result uses one key.)
+        e.slow_sweep_distinct =
+            static_cast<std::size_t>(std::max<long long>(0, c.get_int("core.slow_sweep_distinct", 15)));
         e.syn_rate_max = count(c, "core.syn_rate_max", 50);
         e.bruteforce_attempts = count(c, "core.bruteforce_attempts", 5);
         e.score_watch = static_cast<double>(c.get_int("core.score_watch", 30));
@@ -89,6 +97,7 @@ struct EngineConfig {
         e.score_block = static_cast<double>(c.get_int("core.score_block", 90));
         e.points_trap = static_cast<double>(c.get_int("core.points_trap", 60));
         e.points_sweep = static_cast<double>(c.get_int("core.points_sweep", 40));
+        e.points_slow_sweep = static_cast<double>(c.get_int("core.points_slow_sweep", 60));
         e.points_syn = static_cast<double>(c.get_int("core.points_syn", 40));
         e.points_badflags = static_cast<double>(c.get_int("core.points_badflags", 40));
         e.points_brute = static_cast<double>(c.get_int("core.points_brute", 60));

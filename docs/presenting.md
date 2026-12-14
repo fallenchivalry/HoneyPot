@@ -50,7 +50,8 @@ The console works offline: without internet it falls back from IBM Plex to the s
    - The normal user's lights go to the real service and stay green.
    - The scanner hits a trap port: the TRAP segment lights, "+60 trap port", its lane turns violet
      and everything it sends after that goes to the decoy.
-   - The sweep climbs through ports; at the 10th, SWEEP lights and it is diverted.
+   - The sweep climbs through ports; at the 10th, SWEEP lights and it is diverted. (Run **Slow sweep**
+     on its own to see SLOW SWEEP light at the 15th port instead, about 28 s in.)
    - The password attack fills "Caught in the decoys" with the passwords it tries; BRUTE lights at
      the 5th failure. Password guessing alone keeps it at the decoy, never BLOCK, so credentials
      keep being captured.
@@ -58,7 +59,7 @@ The console works offline: without internet it falls back from IBM Plex to the s
    decoded event: "ports in window 10 of 10", score 0 to 60, REDIRECT until +60 s, and the Why.
 4. **Recorded.** A capture with every attack type, played through the parser and the real engine
    (offline, no network). At 16× the scans, forged-flags packets (FIN, NULL, XMAS) and the SYN
-   flood go by in a minute; meters drain visibly as scores decay; scrub back to any moment.
+   flood go by in a minute (the slow sweep at the end of the capture is caught at 28 s); meters drain visibly as scores decay; scrub back to any moment.
 5. **Press D.** The engine without the presentation layer:
    - **Log**: the raw JSONL records as they arrive, filterable by type.
    - **Rules**: how often each rule fired, decisions, the parser's probe hints, parse errors,
@@ -80,7 +81,7 @@ The console works offline: without internet it falls back from IBM Plex to the s
 | Can a forged packet get an innocent address blocked? | Recorded, a FIN or NULL source: one packet only reaches WATCH ("its sender can be spoofed") |
 | Why two SYN modes? | Debug, Evaluation: precision against latency, from the run |
 | How do you know the parser is right? | `hp_pcap_stats` on the same file against Wireshark's Protocol Hierarchy (`docs/STATUS.md`) |
-| Does the slow sweep get caught? | Simulate attack, Slow sweep: 2 s apart it stays under 10 ports in 10 s. A stated limit, not a bug |
+| Does the slow sweep get caught? | Simulate attack, Slow sweep: one port every 2 s never trips the fast rule (10 ports in 10 s), but the long-window rule (15 distinct ports in 5 min, `core.slow_sweep_*`) fires at the 15th port, about 28 s in. In Recorded it is the last attacker, 10.0.0.76. Honest limit: slower than one port every 20 s stays under any finite window; raise `core.slow_sweep_window_s` to move the line, it costs no extra memory |
 | Why does a sweep redirect at the 10th port with +60, not +40? | Debug, Config: `points_sweep` is 60 here, flagged against 40 in the contract doc |
 | How much memory does a source cost? | Debug, Engine: bytes per source and the LRU cap |
 | Where is this decision in the code? | `split_a_core/engine/engine.h`, `on_event`; the Why follows its order |

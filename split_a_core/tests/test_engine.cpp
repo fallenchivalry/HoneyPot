@@ -118,12 +118,93 @@ HP_TEST(fast_port_sweep_watch_then_redirect) {
     HP_CHECK_EQ(d[19].expires, 2 * S + 60 * S);
 }
 
-HP_TEST(slow_scan_stays_under_the_window) {
+HP_TEST(slow_scan_is_caught_by_the_long_window) {
     Engine eng(test_cfg());
-    std::vector<Event> evs;  // one new port every 2 s: at most 5 distinct per 10 s window
+    std::vector<Event> evs;  // one new port every 2 s: never more than 5 distinct per 10 s window
+    for (int i = 0; i < 30; ++i)
+        evs.push_back(mk_event(i * 2 * S, kScanner, static_cast<std::uint16_t>(1000 + i)));
+    auto d = run_events(eng, evs);
+    for (int i = 0; i < 14; ++i) HP_CHECK(d[i].action == Action::ALLOW);  // ports 1..14
+    HP_CHECK(d[14].action == Action::REDIRECT);                           // the 15th distinct port, t = 28 s
+    HP_CHECK(d[14].reason == Reason::PORT_SWEEP);
+    HP_CHECK_EQ(d[14].expires, 28 * S + 60 * S);
+    HP_CHECK_EQ(eng.stats().slow_sweep_hits, 1u);
+    for (int i = 15; i < 30; ++i) HP_CHECK(d[i].action == Action::REDIRECT);
+}
+
+HP_TEST(slow_sweep_trace_says_which_window_fired) {
+    Engine eng(test_cfg());
+    for (int i = 0; i < 14; ++i) {
+        eng.on_event(mk_event(i * 2 * S, kScanner, static_cast<std::uint16_t>(1000 + i)));
+        HP_CHECK(!eng.last_eval().slow_fired);
+        HP_CHECK_EQ(eng.last_eval().slow_ports_in_window, i + 1);
+    }
+    eng.on_event(mk_event(28 * S, kScanner, 1014));
+    HP_CHECK(eng.last_eval().slow_fired);
+    HP_CHECK(eng.last_eval().fired_rule(Reason::PORT_SWEEP));
+    // A fast sweep is not reported as a slow one.
+    Engine fast(test_cfg());
+    for (int i = 0; i < 10; ++i) fast.on_event(mk_event(i * S / 10, kScanner, static_cast<std::uint16_t>(2000 + i)));
+    HP_CHECK(fast.last_eval().fired_rule(Reason::PORT_SWEEP));
+    HP_CHECK(!fast.last_eval().slow_fired);
+    HP_CHECK_EQ(fast.stats().slow_sweep_hits, 0u);
+}
+
+HP_TEST(slow_sweep_window_slides_and_repeat_ports_do_not_count) {
+    Engine eng(test_cfg());  // 15 distinct ports in 300 s
+    std::vector<Event> evs;  // one new port every 25 s: only 12 fit in any 300 s window
+    for (int i = 0; i < 40; ++i)
+        evs.push_back(mk_event(i * 25 * S, kScanner, static_cast<std::uint16_t>(1000 + i)));
+    for (const Decision& d : run_events(eng, evs)) HP_CHECK(d.action == Action::ALLOW);
+
+    Engine again(test_cfg());  // the same 3 ports over and over is a client, not a sweep
+    std::vector<Event> rep;
+    for (int i = 0; i < 90; ++i) rep.push_back(mk_event(i * 3 * S, kScanner, static_cast<std::uint16_t>(80 + i % 3)));
+    for (const Decision& d : run_events(again, rep)) HP_CHECK(d.action == Action::ALLOW);
+}
+
+HP_TEST(very_slow_scan_still_evades_known_limit) {
+    // The honest remaining limit: slower than 15 ports per 300 s (one port every 20 s or more)
+    // is below any finite window. Raise core.slow_sweep_window_s to move the line.
+    Engine eng(test_cfg());
+    std::vector<Event> evs;
+    for (int i = 0; i < 30; ++i)
+        evs.push_back(mk_event(i * 30 * S, kScanner, static_cast<std::uint16_t>(1000 + i)));
+    for (const Decision& d : run_events(eng, evs)) HP_CHECK(d.action == Action::ALLOW);
+
+    EngineConfig wide = test_cfg();
+    wide.slow_sweep_window_us = 900 * S;  // a longer window catches it; memory stays bounded by the threshold
+    Engine w(wide);
+    auto d = run_events(w, evs);
+    HP_CHECK(d[14].action == Action::REDIRECT);
+}
+
+HP_TEST(slow_sweep_can_be_turned_off_and_is_read_from_config) {
+    EngineConfig off = test_cfg();
+    off.slow_sweep_distinct = 0;
+    Engine eng(off);
+    std::vector<Event> evs;
     for (int i = 0; i < 30; ++i)
         evs.push_back(mk_event(i * 2 * S, kScanner, static_cast<std::uint16_t>(1000 + i)));
     for (const Decision& d : run_events(eng, evs)) HP_CHECK(d.action == Action::ALLOW);
+
+    Config c;
+    c.parse("core.slow_sweep_distinct = 20\ncore.slow_sweep_window_s = 120\ncore.points_slow_sweep = 30\n");
+    EngineConfig e = EngineConfig::from_config(c);
+    HP_CHECK_EQ(e.slow_sweep_distinct, 20u);
+    HP_CHECK_EQ(e.slow_sweep_window_us, 120 * S);
+    HP_CHECK_EQ(e.points_slow_sweep, 30.0);
+    HP_CHECK_EQ(EngineConfig::from_config(Config()).slow_sweep_distinct, 15u);  // defaults
+}
+
+HP_TEST(slow_sweep_is_one_offence_when_the_fast_rule_fires_too) {
+    Engine eng(test_cfg());  // a quick sweep also fills the slow list; it must not fire twice
+    std::vector<Event> evs;
+    for (int i = 0; i < 40; ++i)
+        evs.push_back(mk_event(i * S / 10, kScanner, static_cast<std::uint16_t>(1000 + i)));
+    auto d = run_events(eng, evs);
+    HP_CHECK(d[9].action == Action::WATCH);  // 10th port: one sweep's worth of points (40)
+    HP_CHECK_EQ(eng.stats().slow_sweep_hits, 0u);
 }
 
 HP_TEST(syn_burst_fires_on_the_51st_syn) {
@@ -333,7 +414,9 @@ HP_TEST(sweep_split_across_a_window_boundary_is_still_caught) {
 }
 
 HP_TEST(port_leaving_the_window_stops_counting) {
-    Engine eng(test_cfg());
+    EngineConfig cfg = test_cfg();
+    cfg.slow_sweep_distinct = 0;  // this test is about the short window alone
+    Engine eng(cfg);
     std::vector<Event> evs;
     for (int i = 0; i < 9; ++i) evs.push_back(mk_event(i * S / 10, kScanner, static_cast<std::uint16_t>(100 + i)));
     // The first batch is 10+ s old by now, so it no longer counts toward the 10 distinct.
@@ -347,6 +430,7 @@ HP_TEST(sliding_sweep_matches_brute_force) {
     EngineConfig c;  // no trap ports
     c.sweep_window_us = 5 * S;
     c.port_sweep_distinct = 7;
+    c.slow_sweep_distinct = 0;  // the long window has its own model below
     c.points_sweep = 1;
     c.score_watch = 1;
     c.score_redirect = 1e9;
@@ -372,6 +456,41 @@ HP_TEST(sliding_sweep_matches_brute_force) {
         if (d.score != fires) break;
     }
     HP_CHECK(fires > 50);  // the trace really keeps tripping the rule
+}
+
+// The same model for the long window: the fast rule is out of reach, so only the slow rule fires.
+HP_TEST(slow_sliding_sweep_matches_brute_force) {
+    EngineConfig c;
+    c.sweep_window_us = 1 * S;
+    c.port_sweep_distinct = 1000;
+    c.slow_sweep_window_us = 60 * S;
+    c.slow_sweep_distinct = 9;
+    c.points_slow_sweep = 1;
+    c.score_watch = 1;
+    c.score_redirect = 1e9;
+    c.score_block = 1e9;
+    c.decay_per_s = 0.0;
+    Engine eng(c);
+
+    std::mt19937 rng(21);
+    std::map<std::uint16_t, TimeUs> live;
+    TimeUs t = 0;
+    std::uint64_t fires = 0;
+    for (int i = 0; i < 5000; ++i) {
+        t += rng() % 12000000;
+        const std::uint16_t port = static_cast<std::uint16_t>(rng() % 40);
+        for (auto it = live.begin(); it != live.end();) it = (it->second + c.slow_sweep_window_us <= t) ? live.erase(it) : std::next(it);
+        live[port] = t;
+        if (live.size() >= c.slow_sweep_distinct) {
+            ++fires;
+            live.clear();
+        }
+        const Decision d = eng.on_event(mk_event(t, kScanner, port));
+        HP_CHECK_EQ(d.score, fires);
+        if (d.score != fires) break;
+    }
+    HP_CHECK(fires > 50);
+    HP_CHECK_EQ(eng.stats().slow_sweep_hits, fires);
 }
 
 HP_TEST(stats_record_has_the_stat_schema) {

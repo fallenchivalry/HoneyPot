@@ -587,8 +587,8 @@ HP_TEST(compare_trace_immediate_versus_resolved) {
         }
         if (r.src == make_ipv4(10, 0, 0, 66)) HP_CHECK(b.flagged.at(r.src.v) - r.start < 5 * kUsPerSec);  // RSTs resolve it fast
     }
-    HP_CHECK_EQ(a.hints.at(ScanHint::SYN_ONLY), 3 + 12 + 25 + kScanPorts + 25 + kBurstSyns + 1);  // web, multiport, sweep, connect, filtered, burst, ftp
-    HP_CHECK_EQ(b.hints.at(ScanHint::SYN_ONLY), 25 + 25 + kBurstSyns);  // only SYNs that never completed
+    HP_CHECK_EQ(a.hints.at(ScanHint::SYN_ONLY), 3 + 12 + 25 + kScanPorts + 25 + kBurstSyns + 1 + 25);  // web, multiport, sweep, connect, filtered, burst, ftp, slow sweep
+    HP_CHECK_EQ(b.hints.at(ScanHint::SYN_ONLY), 25 + 25 + kBurstSyns + 25);  // only SYNs that never completed (sweep, filtered sweep, burst, slow sweep)
     for (const Outcome* o : {&a, &b}) {
         HP_CHECK_EQ(o->hints.at(ScanHint::CONNECT), kScanPorts);
         HP_CHECK_EQ(o->hints.at(ScanHint::ACK), kScanPorts);
@@ -733,7 +733,7 @@ HP_TEST(tracker_can_be_switched_off) {
     SourceOptions o;
     o.use_tracker = false;
     const Outcome r = run_mock(tr, o);
-    HP_CHECK_EQ(r.hints.at(ScanHint::SYN_ONLY), 3 + 12 + 25 + kScanPorts + 25 + kBurstSyns + 1);  // every SYN, as in the MVP
+    HP_CHECK_EQ(r.hints.at(ScanHint::SYN_ONLY), 3 + 12 + 25 + kScanPorts + 25 + kBurstSyns + 1 + 25);  // every SYN, as in the MVP
     HP_CHECK_EQ(r.hints.count(ScanHint::CONNECT), 0u);
     HP_CHECK_EQ(r.hints.count(ScanHint::ACK), 0u);
     HP_CHECK_EQ(r.hints.count(ScanHint::UDP_PROBE), 0u);

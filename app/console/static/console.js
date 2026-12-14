@@ -9,9 +9,10 @@
 // recording animates exactly like live traffic.
 
 const ACTIONS = ["ALLOW", "WATCH", "REDIRECT", "BLOCK"];
-const RULES = [  // the five scoring rules, in ring order; pts = the config key for their points
+const RULES = [  // the six scoring rules, in ring order; pts = the config key for their points
   { id: "TRAP_HIT", label: "trap port", short: "TRAP", pts: "points_trap" },
   { id: "PORT_SWEEP", label: "port sweep", short: "SWEEP", pts: "points_sweep" },
+  { id: "SLOW_SWEEP", label: "slow port sweep", short: "SLOW SWEEP", pts: "points_slow_sweep" },  // the engine reports it as PORT_SWEEP; the explain record's slow=1 tells them apart
   { id: "SYN_RATE", label: "SYN flood", short: "SYN RATE", pts: "points_syn" },
   { id: "BRUTE_FORCE", label: "password guessing", short: "BRUTE", pts: "points_brute" },
   { id: "BAD_FLAGS", label: "forged TCP flags", short: "FLAGS", pts: "points_badflags" },
@@ -111,6 +112,9 @@ function ingest(r, animate) {
     }
     case "explain": {
       S.hasExplain = true;
+      // The engine logs both sweep rules as PORT_SWEEP (the contract has one reason for it); the explain
+      // record's slow flag says it was the long-window one, so the console shows it as its own rule.
+      if (Number(r.slow) === 1 && r.fired) r.fired = r.fired.split(",").map((f) => (f === "PORT_SWEEP" ? "SLOW_SWEEP" : f)).join(",");
       const s = source(r.src);
       s.ex.push(r);
       s.last = r;
@@ -826,11 +830,13 @@ function explainSteps(e) {
     const p = cfg(RULE[f] ? RULE[f].pts : "", 0);
     if (f === "TRAP_HIT") steps.push("Port " + e.dport + " is a trap port: +" + p + ".");
     if (f === "PORT_SWEEP") steps.push(e.ports + " distinct ports within " + cfg("sweep_window_s", 10) + " s reached the limit of " + cfg("port_sweep_distinct", 10) + ": +" + p + ".");
+    if (f === "SLOW_SWEEP") steps.push(cfg("slow_sweep_distinct", 15) + " distinct ports within " + cfg("slow_sweep_window_s", 300) + " s. Each probe was slow enough to stay under the fast rule (" + cfg("port_sweep_distinct", 10) + " in " + cfg("sweep_window_s", 10) + " s), but together they are a sweep: +" + p + ".");
     if (f === "SYN_RATE") steps.push(e.syn + " half-open connections within " + cfg("syn_window_s", 5) + " s, more than " + cfg("syn_rate_max", 50) + ": +" + p + ".");
     if (f === "BRUTE_FORCE") steps.push(e.auth + " failed logins within " + cfg("auth_window_s", 30) + " s: +" + p + ".");
     if (f === "BAD_FLAGS") steps.push(e.hint + " is a forged-flags packet: +" + p + ". One alone only reaches WATCH, because its sender can be spoofed.");
   }
   if (!fired.length && e.ports >= 0) steps.push("Counted toward the sweep: " + e.ports + " of " + cfg("port_sweep_distinct", 10) + " distinct ports in " + cfg("sweep_window_s", 10) + " s.");
+  if (!fired.length && e.slow_ports >= 0) steps.push("Counted toward the slow sweep: " + e.slow_ports + " of " + cfg("slow_sweep_distinct", 15) + " distinct ports in " + cfg("slow_sweep_window_s", 300) + " s.");
   if (!fired.length && e.auth >= 0) steps.push("Failed logins so far: " + e.auth + " of " + cfg("bruteforce_attempts", 5) + " in " + cfg("auth_window_s", 30) + " s.");
   steps.push("Score " + fmt1(e.score_before) + " → " + fmt1(e.score) + " (WATCH at " + cfg("score_watch", 30) + ", decoy at " + cfg("score_redirect", 60) + ", BLOCK at " + cfg("score_block", 90) + ").");
   if (e.cap === "first_offence_block") steps.push("High enough to BLOCK, but a first offence never blocks: it goes to the decoy instead.");
@@ -918,6 +924,7 @@ function renderStory() {
       const cnt = (v, lim) => (v < 0 ? "not evaluated" : v + " of " + lim);
       tree.appendChild(treeNode("Engine evaluation", [["path", x.path], ["score", fmt1(x.score_before) + " → " + fmt1(x.score)],
         ["fired", x.fired || "nothing"], ["held back by", x.cap || "-"], ["ports in window", cnt(x.ports, cfg("port_sweep_distinct", 10))],
+        ["ports in slow window", cfg("slow_sweep_distinct", 15) > 0 ? cnt(x.slow_ports, cfg("slow_sweep_distinct", 15)) : "off"],
         ["SYN-only in window", cnt(x.syn, cfg("syn_rate_max", 50))], ["failed logins", cnt(x.auth, cfg("bruteforce_attempts", 5))], ["strikes", x.strikes]], true));
       tree.appendChild(treeNode("Decision", [["action", x.action], ["reason", x.reason], ["score", Math.trunc(Number(x.score))],
         ["expires", x.expires ? rel(x.expires) + " s" : "no ban"], ["route", ROUTE_OF[x.action] === "decoy" ? "decoy" : ROUTE_OF[x.action] === "dropped" ? "blocked" : "real service"]], true));
@@ -1194,7 +1201,7 @@ async function simulate(kind) {
   if (!(await ensureGateway())) return;
   const run = async (k) => {
     const src = freshSource(k);
-    try { await api("/api/attack", { scenario: k, src }); toast(({ scan: "Port scan", sweep: "Port sweep", slow: "Slow sweep", brute: "Password attack", burst: "Connection burst", benign: "Normal user" })[k] + " from " + src); }
+    try { await api("/api/attack", { scenario: k, src }); toast(({ scan: "Port scan", sweep: "Port sweep", slow: "Slow sweep (2 s apart)", brute: "Password attack", burst: "Connection burst", benign: "Normal user" })[k] + " from " + src); }
     catch (e) { toast(e.message, true); }
   };
   if (kind !== "demo") { run(kind); return; }

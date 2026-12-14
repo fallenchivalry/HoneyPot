@@ -7,6 +7,7 @@ It writes a throw-away config with free ports, starts `hp_app --gateway`, runs a
 scenarios against it and then reads the JSONL log. Exit code 0 = the "done when" of the plan holds:
   - a port scan ends at a decoy, the decision is logged,
   - a sweep of the lure ports is caught at the 10th port,
+  - a slow sweep (1.2 s apart, under the fast rule's rate) is caught by the long-window rule,
   - FTP guesses are captured,
   - a benign client is never redirected.
 """
@@ -86,7 +87,8 @@ def main():
         f.write("gw.service_ports = %d\ngw.trap_ports = %d, %d\ngw.decoy_http_port = %d\n"
                 "gw.decoy_ftp_port = %d\ngw.real_port = %d\ngw.lure_range = %d-%d\n"
                 "core.port_sweep_distinct = 10\n"
-                "core.points_sweep = 60\n" % (service, trap1, trap2, http_decoy, ftp_decoy, real, lure, lure + 11))
+                "core.points_sweep = 60\n"
+                "core.slow_sweep_distinct = 12\ncore.slow_sweep_window_s = 60\ncore.points_slow_sweep = 60\n" % (service, trap1, trap2, http_decoy, ftp_decoy, real, lure, lure + 11))
 
     gw = subprocess.Popen([app, "--gateway", "--config", cfg, "--log", log, "--seconds", "120"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -112,6 +114,11 @@ def main():
         out = sim(cfg, "sweep", "--src", "127.0.0.3", "--delay", "0")
         check("first redirected to a decoy at port %d" % (lure + 9) in out.stdout, "sweep is redirected at the 10th distinct port")
 
+        print("== slow lure sweep (1.2 s apart: at most 9 ports per 10 s, so the fast rule never fires)")
+        out = sim(cfg, "slow", "--src", "127.0.0.4", "--delay", "1.2")
+        check("first redirected to a decoy at port %d" % (lure + 11) in out.stdout,
+              "slow sweep is redirected at the 12th distinct port by the long-window rule")
+
         print("== ftp brute force")
         out = sim(cfg, "brute", "--src", "127.0.0.5", "--count", "3")
         check(out.stdout.count("530 Login incorrect") == 3, "ftp decoy rejects every guess")
@@ -132,6 +139,8 @@ def main():
           "scanner has a REDIRECT / TRAP_HIT decision in the log")
     check(any(r["type"] == "decision" and r["reason"] == "PORT_SWEEP" for r in by_src.get("127.0.0.3", [])),
           "sweeper has a REDIRECT / PORT_SWEEP decision in the log")
+    check(any(r["type"] == "decision" and r["reason"] == "PORT_SWEEP" for r in by_src.get("127.0.0.4", [])),
+          "slow sweeper has a REDIRECT / PORT_SWEEP decision in the log")
     check(sum(1 for r in by_src.get("127.0.0.5", []) if r["type"] == "decoy" and "pass=" in r["detail"]) == 3,
           "all 3 ftp guesses are in the log as decoy records")
     for benign in ("127.0.0.9", "127.0.0.10"):

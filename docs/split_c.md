@@ -19,7 +19,10 @@ attacker (127.0.0.2) --TCP--> gateway listening on 8080 / a trap port / a lure p
 Plain TCP connects to a listening port are all a user-space program can see. A sweep over
 ports nobody listens on is invisible to it (that is Split B's job in replay mode). That is
 why the gateway also listens on a **lure range** (`gw.lure_range`, ports 7001-7030): a
-scanner walking those ports gives the detector 10+ distinct destination ports.
+scanner walking those ports gives the detector 10+ distinct destination ports. A scanner that spaces
+its probes out (`attack_sim.py slow`, one port every 2 s) never has 10 ports inside the 10 s window,
+but the engine's long-window rule (`core.slow_sweep_*`: 15 distinct ports in 5 minutes) redirects it at
+the 15th port. `e2e_check.py` covers this too.
 
 ## Read the code in this order
 
@@ -62,7 +65,7 @@ differences. `data/gateway.jsonl` is the log the dashboard reads.
 | NAT table: idle timeout, byte counters, sticky decision until `expires` | `nat/nat_table.*` |
 | JSONL log (`conn`, `decoy`; `event`, `decision` mirrored from run_pipeline) | `gateway.cpp` |
 | Dashboard: feed, flagged sources, counters, captures, rule breakdown | `dashboard/` |
-| attack_sim: scan, slow scan, brute force, benign, burst | `attack_sim/attack_sim.py` |
+| attack_sim: scan, sweep, slow sweep (caught by the long window), brute force, benign, burst | `attack_sim/attack_sim.py` |
 | Gateway integration tests + end-to-end | `tests/`, `attack_sim/e2e_check.py` (ctest `gateway_e2e`) |
 
 Not done (stretch): iptables DNAT validation, tarpit, admin console, SSH/DNS decoys.

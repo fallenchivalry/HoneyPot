@@ -38,7 +38,8 @@ struct SourceState {
           score_ts(now),
           syn(c.syn_window_us, c.syn_capacity),
           auth(c.auth_window_us, c.auth_capacity),
-          ports(8) {}
+          ports(8),
+          slow_ports(8) {}
 
     Ipv4 src;
     TimeUs first_seen;
@@ -68,6 +69,12 @@ struct SourceState {
     // `port_sweep_distinct` fires the rule and clears the list, so memory per
     // source is bounded by that threshold.
     LruList<std::uint16_t, TimeUs> ports;
+
+    // Slow-sweep state: the same idea over a much longer window (core.slow_sweep_window_s,
+    // minutes). It catches a scanner that spaces its probes out to stay under the fast
+    // window's rate. Reaching `slow_sweep_distinct` fires the rule and clears the list, so
+    // memory per source is bounded by that threshold, not by how long the window is.
+    LruList<std::uint16_t, TimeUs> slow_ports;
 
     void touch(TimeUs ts) {
         if (ts > last_seen) last_seen = ts;

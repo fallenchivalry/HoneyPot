@@ -47,7 +47,7 @@ build/bin/hp_replay_eval data/traces/compare.pcap data/traces/compare_truth.csv 
 build/bin/hp_pcap_stats data/traces/compare.pcap          # protocol mix, handshakes, DNS, ARP
 build/bin/hp_app --gateway --log data/gateway.jsonl       # gateway; Split C's dashboard:
 python3 split_c_gateway/dashboard/server.py --log data/gateway.jsonl   # http://127.0.0.1:8088
-python3 split_c_gateway/attack_sim/attack_sim.py scan     # scan, sweep, slow, brute, benign, burst
+python3 split_c_gateway/attack_sim/attack_sim.py scan     # scan, sweep, slow (caught by the long window), brute, benign, burst
 ```
 
 On Windows with Visual Studio the programs are in `build\bin\Release\`. `hp_app --help` lists

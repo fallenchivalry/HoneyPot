@@ -442,7 +442,10 @@ Trace make_compare_trace(std::uint32_t seed) {
                     "xmas_scan");
     b.add_syn_burst(make_ipv4(10, 0, 0, 74), server, at(220), kBurstSyns, 9, 30000);
     b.add_ftp_bruteforce(make_ipv4(10, 0, 0, 75), server, at(230), kBruteAttempts, 1500000);
-    b.add_ping(make_ipv4(10, 0, 2, 10), server, at(250), 3);  // keeps the clock running past the timeouts
+    // A slow sweep: one closed port every 2 s, so never more than 5 distinct ports per 10 s. Only the
+    // engine's long-window rule (15 distinct ports in 5 min) can catch it, at about the 15th port.
+    b.add_syn_sweep(make_ipv4(10, 0, 0, 76), server, at(260), 25, 20, 2 * kUsPerSec);
+    b.add_ping(make_ipv4(10, 0, 2, 10), server, at(330), 3);  // keeps the clock running past the timeouts
     return b.finish();
 }
 

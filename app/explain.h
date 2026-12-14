@@ -71,12 +71,15 @@ inline LogRecord config_record(TimeUs t, const core::EngineConfig& c, const Conf
     put_real(r, "score_block", c.score_block);
     put_real(r, "points_trap", c.points_trap);
     put_real(r, "points_sweep", c.points_sweep);
+    put_real(r, "points_slow_sweep", c.points_slow_sweep);
     put_real(r, "points_syn", c.points_syn);
     put_real(r, "points_badflags", c.points_badflags);
     put_real(r, "points_brute", c.points_brute);
     put_real(r, "decay_per_s", c.decay_per_s);
     r.num("port_sweep_distinct", c.port_sweep_distinct)
         .num("sweep_window_s", c.sweep_window_us / kUsPerSec)
+        .num("slow_sweep_distinct", c.slow_sweep_distinct)
+        .num("slow_sweep_window_s", c.slow_sweep_window_us / kUsPerSec)
         .num("syn_rate_max", c.syn_rate_max)
         .num("syn_window_s", c.syn_window_us / kUsPerSec)
         .num("bruteforce_attempts", c.bruteforce_attempts)
@@ -125,6 +128,8 @@ public:
         r.str("action", to_string(d.action)).str("reason", to_string(d.reason)).str("fired", fired_list(x));
         r.str("cap", cap_name(x.cap)).num("probe", x.probe ? 1 : 0);
         put_int(r, "ports", x.ports_in_window);
+        put_int(r, "slow_ports", x.slow_ports_in_window);
+        r.num("slow", x.slow_fired ? 1 : 0);
         put_int(r, "syn", x.syn_in_window);
         put_int(r, "auth", x.auth_in_window);
         r.num("strikes", x.strikes).num("expires", d.expires);
