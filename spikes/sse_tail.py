@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Spike 4: serve a JSONL log to a browser page live (the dashboard's transport).
 
-    python spikes/sse_tail.py --log events.jsonl --port 8000
-    open http://localhost:8000
+    python spikes/sse_tail.py --log events.jsonl --port 8088
+    open http://localhost:8088   (not 8000: that is a trap port)
 
 Standard library only. Each new line appended to the log is pushed to the page
 as a server-sent event. Split C builds the real dashboard on this same idea.
@@ -59,7 +59,7 @@ def make_handler(log_path):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--log", required=True, help="JSONL file to tail")
-    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--port", type=int, default=8088)  # 8000 and 8001 are trap ports
     args = ap.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.log))
     print(f"serving http://localhost:{args.port}  (tailing {args.log})")

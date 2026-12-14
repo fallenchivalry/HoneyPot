@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Honeypot console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<!-- Non-blocking: in a lab with no internet the page renders at once in the system fallback fonts. -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="/static/console.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2.5l11.7 6.75v13.5L16 29.5 4.3 22.75V9.25z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="16" cy="16" r="4.2" fill="currentColor"/><path d="M16 9.5v-3M16 25.5v-3M9.5 16h-3M25.5 16h-3" stroke="currentColor" stroke-width="1.8"/></svg>
+    <div class="brand-text">
+      <span class="name">Honeypot</span>
+      <span class="tagline">Detection and deception engine</span>
+    </div>
+  </div>
+
+  <div class="source" role="group" aria-label="What to watch">
+    <div class="seg" id="mode-seg">
+      <button type="button" data-mode="live" aria-pressed="true"><span class="live-dot" aria-hidden="true"></span>Live</button>
+      <button type="button" data-mode="replay" aria-pressed="false">Recorded</button>
+    </div>
+    <div class="player" id="player" hidden>
+      <button type="button" id="btn-play" class="icon" aria-label="Pause"><svg viewBox="0 0 16 16" aria-hidden="true"><path id="play-glyph" d="M4 3h3v10H4zM9 3h3v10H9z"/></svg></button>
+      <button type="button" id="btn-restart" class="icon" aria-label="Restart"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h2v10H3zM13 3v10L6 8z"/></svg></button>
+      <div class="scrub" id="scrub" role="slider" tabindex="0" aria-label="Position in the recording" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="scrub-fill" id="scrub-fill"></div></div>
+      <span class="ptime" id="ptime">0.0 s</span>
+      <select id="speed" aria-label="Playback speed">
+        <option value="1">1×</option><option value="4" selected>4×</option><option value="16">16×</option><option value="64">64×</option>
+      </select>
+    </div>
+    <span class="status" id="status">Connecting…</span>
+  </div>
+
+  <div class="actions">
+    <div class="menu-wrap">
+      <button type="button" id="btn-sim" class="primary" aria-haspopup="true" aria-expanded="false">Simulate attack</button>
+      <div class="menu" id="sim-menu" role="menu" hidden>
+        <button role="menuitem" type="button" data-sim="demo"><b>Full attack demo</b><span>A normal user, then a scan, a sweep and a password attack, about 25 s</span></button>
+        <button role="menuitem" type="button" data-sim="scan"><b>Port scan</b><span>Knocks on trap ports: caught on the first one</span></button>
+        <button role="menuitem" type="button" data-sim="sweep"><b>Port sweep</b><span>Tries 30 ports in a row: caught at the 10th</span></button>
+        <button role="menuitem" type="button" data-sim="brute"><b>Password attack</b><span>Guesses FTP passwords at a decoy</span></button>
+        <button role="menuitem" type="button" data-sim="slow"><b>Slow sweep</b><span>Sneaks under the rate limit: a known blind spot</span></button>
+        <button role="menuitem" type="button" data-sim="burst"><b>Connection burst</b><span>Sixty connections at once</span></button>
+        <button role="menuitem" type="button" data-sim="benign"><b>Normal user</b><span>Five ordinary page loads: must stay allowed</span></button>
+        <hr>
+        <button role="menuitem" type="button" data-sim="recorded"><b>Play a recorded attack</b><span>Every attack type from a capture file; needs no network</span></button>
+      </div>
+    </div>
+    <label class="switch" title="Debug panel (D)">
+      <input type="checkbox" id="debug-toggle">
+      <span class="track" aria-hidden="true"></span>
+      <span>Debug</span>
+      <kbd>D</kbd>
+    </label>
+  </div>
+</header>
+
+<div class="shell">
+<main id="main">
+  <section class="stats" id="stats" aria-label="Engine totals"></section>
+
+  <section class="flow-wrap" aria-label="Live traffic flow">
+    <canvas id="flow" role="img" aria-label="Traffic flowing from sources through the decision engine to the real service, the decoys, or blocked"></canvas>
+    <div class="flow-empty" id="flow-empty" hidden>
+      <h2 id="empty-title">Waiting for traffic</h2>
+      <p id="empty-text">The honeypot is ready. Start it and attack it, or play a recorded attack.</p>
+      <div class="empty-actions">
+        <button type="button" class="primary" id="btn-empty-live">Start the honeypot and attack it</button>
+        <button type="button" id="btn-empty-rec">Play a recorded attack</button>
+      </div>
+    </div>
+    <p class="sr-only" aria-live="polite" id="flow-summary"></p>
+  </section>
+
+  <section class="lower">
+    <div class="col-left">
+      <div class="card" id="threat-card">
+        <div class="card-head">
+          <h2>Threat levels</h2>
+          <span class="scale" aria-hidden="true"><i class="w"></i>Watch <i class="r"></i>Decoy <i class="b"></i>Block</span>
+        </div>
+        <div class="threats" id="threats"></div>
+      </div>
+      <div class="card" id="capture-card">
+        <div class="card-head"><h2>Caught in the decoys</h2><span class="count" id="capture-count"></span></div>
+        <ol class="captures" id="captures"></ol>
+      </div>
+    </div>
+    <div class="card stream-card">
+      <div class="card-head">
+        <h2>Packet stream</h2>
+        <span class="count" id="stream-count"></span>
+      </div>
+      <div class="stream" id="stream" tabindex="0" aria-label="Every event and its decision, newest at the bottom">
+        <table>
+          <thead><tr><th class="n">No.</th><th class="n">Time</th><th>Source</th><th class="n">Port</th><th>Proto</th><th>Info</th><th>Decision</th><th>Rule</th></tr></thead>
+          <tbody id="stream-body"></tbody>
+        </table>
+      </div>
+      <button type="button" class="jump" id="jump" hidden>Newest</button>
+    </div>
+  </section>
+</main>
+
+<aside class="story" id="story" aria-label="Source details" hidden>
+  <div class="story-head">
+    <div id="story-title"></div>
+    <button type="button" class="icon close" id="story-close" aria-label="Close details"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.6"/></svg></button>
+  </div>
+  <div class="story-body" id="story-body"></div>
+</aside>
+
+<aside class="debug" id="debug" aria-label="Debug panel" hidden>
+  <nav class="dtabs" role="tablist">
+    <button role="tab" data-d="log" aria-selected="true">Log</button>
+    <button role="tab" data-d="rules" aria-selected="false">Rules</button>
+    <button role="tab" data-d="engine" aria-selected="false">Engine</button>
+    <button role="tab" data-d="config" aria-selected="false">Config</button>
+    <button role="tab" data-d="eval" aria-selected="false">Evaluation</button>
+    <button role="tab" data-d="system" aria-selected="false">System</button>
+  </nav>
+  <div class="dbody" id="dbody"></div>
+</aside>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/static/console.js"></script>
+</body>
+</html>

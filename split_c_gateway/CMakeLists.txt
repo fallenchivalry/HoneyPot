@@ -14,6 +14,13 @@ target_link_libraries(hp_gateway PUBLIC hp_common)
 if(WIN32)
   target_link_libraries(hp_gateway PUBLIC ws2_32)
 endif()
+# Containers seam (README): with -DHP_OWN_DS=ON the NAT table runs on Split A's HashTable.
+if(HP_OWN_DS AND TARGET hp_core AND EXISTS "${CMAKE_SOURCE_DIR}/split_a_core/ds/hash_table.h")
+  target_link_libraries(hp_gateway PUBLIC hp_core)
+  target_compile_definitions(hp_gateway PUBLIC HP_OWN_DS=1)
+elseif(HP_OWN_DS)
+  message(WARNING "HP_OWN_DS=ON but Split A's data structures are not built; Split C keeps std containers")
+endif()
 hp_target_setup(hp_gateway)
 
 # Tests. gateway = real sockets on loopback, decoys = protocol logic on plain strings,

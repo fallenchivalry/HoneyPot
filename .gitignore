@@ -11,3 +11,4 @@ __pycache__/
 data/traces/*.pcap
 data/traces/*.csv
 data/*.jsonl
+data/console/

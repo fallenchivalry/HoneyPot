@@ -15,6 +15,11 @@ target_link_libraries(hp_engine_tests PRIVATE hp_core)
 hp_target_setup(hp_engine_tests)
 add_test(NAME engine COMMAND hp_engine_tests)
 
+add_executable(hp_top_n_tests tests/test_top_n.cpp)
+target_link_libraries(hp_top_n_tests PRIVATE hp_core)
+hp_target_setup(hp_top_n_tests)
+add_test(NAME top_n COMMAND hp_top_n_tests)
+
 # Benchmarks (writes CSVs for the DSA report). Build with -DCMAKE_BUILD_TYPE=Release.
 add_executable(hp_bench bench/bench_main.cpp)
 target_link_libraries(hp_bench PRIVATE hp_core)

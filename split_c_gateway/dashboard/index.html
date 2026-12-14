@@ -50,6 +50,7 @@
 </div>
 
 <div class="grid">
+  <div class="card" id="top-card" hidden><h2>Most suspicious sources</h2><div id="top"></div></div>
   <div class="card"><h2>Flagged sources (latest decision per source)</h2><div id="flagged"></div></div>
   <div class="card"><h2>Decoy captures</h2><div id="captures"></div></div>
   <div class="card"><h2>Why sources were flagged</h2><div id="reasons"></div><div id="stat" class="mono"></div></div>
@@ -59,7 +60,7 @@
 <script>
 // Everything that comes from the log (addresses, paths, passwords...) is attacker-controlled,
 // so it is only ever put on the page with textContent, never as HTML.
-const state = { conn: 0, real: 0, decoy: 0, dropped: 0, logins: 0, latest: new Map(), captures: [], stat: null };
+const state = { conn: 0, real: 0, decoy: 0, dropped: 0, logins: 0, latest: new Map(), captures: [], stat: null, top: null };
 let dirty = false;
 
 function el(tag, cls, text) {
@@ -85,6 +86,7 @@ function banLeft(expires) {
 }
 
 function take(rec) {
+  if (rec.type === "top") { state.top = rec; dirty = true; return; }  // a snapshot: keep it out of the feed
   switch (rec.type) {
     case "conn":
       state.conn++;
@@ -122,7 +124,31 @@ function addFeedRow(rec) {
   while (feed.children.length > 150) feed.removeChild(feed.lastChild);
 }
 
+function renderTop() {
+  if (!state.top) return;  // the card stays hidden unless core.top_n > 0
+  document.getElementById("top-card").hidden = false;
+  const box = document.getElementById("top");
+  box.textContent = "";
+  if (!state.top.n) { box.appendChild(el("div", "empty", "no suspicious sources right now")); return; }
+  const t = el("table");
+  const head = el("tr");
+  ["#", "source", "score", "status"].forEach(h => head.appendChild(el("th", "", h)));
+  t.appendChild(head);
+  for (let i = 1; i <= state.top.n; i++) {
+    const r = el("tr");
+    r.appendChild(el("td", "", String(i)));
+    r.appendChild(el("td", "mono", state.top["src" + i]));
+    r.appendChild(el("td", "", String(state.top["score" + i])));
+    const a = el("td");
+    a.appendChild(el("span", "tag " + state.top["action" + i], state.top["action" + i]));
+    r.appendChild(a);
+    t.appendChild(r);
+  }
+  box.appendChild(t);
+}
+
 function render() {
+  renderTop();
   document.getElementById("c-conn").textContent = state.conn;
   document.getElementById("c-real").textContent = state.real;
   document.getElementById("c-decoy").textContent = state.decoy;

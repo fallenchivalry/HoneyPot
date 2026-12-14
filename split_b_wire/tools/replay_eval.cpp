@@ -162,8 +162,17 @@ void print_hints(const Run& r) {
     std::printf("  (NONE %llu)\n", (unsigned long long)(r.hints.count("NONE") ? r.hints.at("NONE") : 0));
 }
 
+// Per labelled source: an attack is a true positive when it reaches REDIRECT in its window (PARTIAL,
+// WATCH only, is a false negative); a benign source is a false positive when it leaves ALLOW.
 struct Tally {
     int pass = 0, partial = 0, miss = 0, fp = 0;
+    int tp = 0, fn = 0, tn = 0;
+    double precision() const { return tp + fp ? double(tp) / (tp + fp) : 1.0; }
+    double recall() const { return tp + fn ? double(tp) / (tp + fn) : 1.0; }
+    double f1() const {
+        const double p = precision(), r = recall();
+        return p + r > 0 ? 2 * p * r / (p + r) : 0.0;
+    }
 };
 
 Tally tally(const Run& r, const std::vector<TruthRow>& truth, TimeUs slack) {
@@ -174,12 +183,81 @@ Tally tally(const Run& r, const std::vector<TruthRow>& truth, TimeUs slack) {
         else if (!std::strcmp(v.text, "PARTIAL")) ++t.partial;
         else if (!std::strcmp(v.text, "MISS")) ++t.miss;
         else ++t.fp;
+        if (row.is_attack()) v.ok ? ++t.tp : ++t.fn;
+        else if (v.ok) ++t.tn;
     }
     return t;
 }
 
 void print_tally(const Tally& t) {
-    std::printf("PASS %d  PARTIAL %d  MISS %d  FALSE+ %d\n", t.pass, t.partial, t.miss, t.fp);
+    std::printf("PASS %d  PARTIAL %d  MISS %d  FALSE+ %d   precision %.2f  recall %.2f  F1 %.2f\n", t.pass, t.partial,
+                t.miss, t.fp, t.precision(), t.recall(), t.f1());
+}
+
+// ---- --json: one object for app/console (no third-party JSON library: everything is ours) ----
+
+std::string jstr(const std::string& s) {
+    std::string o = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') o += '\\';
+        o += c;
+    }
+    return o + "\"";
+}
+
+std::string json_run(const Run& r, const std::vector<TruthRow>& truth, TimeUs slack, const SourceOptions& opt) {
+    char buf[256];
+    std::string o = "{";
+    o += "\"syn_mode\":" + jstr(opt.use_tracker ? (opt.tracker.syn_resolved ? "resolved" : "immediate") : "stateless");
+    std::snprintf(buf, sizeof buf,
+                  ",\"stats\":{\"packets\":%llu,\"events\":%llu,\"non_ip\":%llu,\"malformed\":%llu,\"ts_clamped\":%llu,"
+                  "\"auth_attempts\":%llu}",
+                  (unsigned long long)r.stats.packets_read, (unsigned long long)r.stats.events,
+                  (unsigned long long)r.stats.skipped_non_ip, (unsigned long long)r.stats.malformed_events,
+                  (unsigned long long)r.stats.ts_clamped, (unsigned long long)r.stats.auth_attempts);
+    o += buf;
+    o += ",\"hints\":{";
+    bool first = true;
+    for (const auto& kv : r.hints) {
+        o += (first ? "" : ",") + jstr(kv.first) + ":" + std::to_string(kv.second);
+        first = false;
+    }
+    o += "},\"sources\":[";
+    std::set<std::uint32_t> labelled;
+    first = true;
+    for (const TruthRow& t : truth) {
+        labelled.insert(t.src.v);
+        const Verdict v = judge(r, t, slack);
+        const Reach x = reach(r, t.src.v, t.start, t.end + slack, Action::REDIRECT);
+        o += first ? "{" : ",{";
+        first = false;
+        o += "\"src\":" + jstr(to_string(t.src)) + ",\"class\":" + jstr(t.cls) + ",\"attack\":" +
+             (t.is_attack() ? "true" : "false") + ",\"verdict\":" + jstr(v.text) + ",\"level\":" + jstr(action_name(x.max));
+        if (x.reached && t.is_attack()) {
+            std::snprintf(buf, sizeof buf, ",\"latency_s\":%.3f", double(x.first - t.start) / 1e6);
+            o += buf;
+        }
+        std::snprintf(buf, sizeof buf, ",\"start_us\":%llu,\"end_us\":%llu}", (unsigned long long)t.start,
+                      (unsigned long long)t.end);
+        o += buf;
+    }
+    o += "],\"unlabelled\":[";
+    first = true;
+    for (const auto& kv : r.flags) {
+        if (labelled.count(kv.first)) continue;
+        Action worst = Action::ALLOW;
+        for (const auto& f : kv.second) worst = std::max(worst, f.second);
+        o += (first ? "{" : ",{") + std::string("\"src\":") + jstr(to_string(Ipv4{kv.first})) + ",\"level\":" +
+             jstr(action_name(worst)) + "}";
+        first = false;
+    }
+    const Tally t = tally(r, truth, slack);
+    std::snprintf(buf, sizeof buf,
+                  "],\"tally\":{\"tp\":%d,\"fp\":%d,\"fn\":%d,\"tn\":%d,\"partial\":%d,\"miss\":%d,"
+                  "\"precision\":%.4f,\"recall\":%.4f,\"f1\":%.4f}}",
+                  t.tp, t.fp, t.fn, t.tn, t.partial, t.miss, t.precision(), t.recall(), t.f1());
+    o += buf;
+    return o;
 }
 
 }  // namespace
@@ -188,10 +266,10 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: hp_replay_eval <trace.pcap> <truth.csv> [--config PATH] [--slack-s N] [--verify] [--skip-none]\n"
-                     "                      [--syn-mode immediate|resolved] [--no-tracker] [--compare]\n");
+                     "                      [--syn-mode immediate|resolved] [--no-tracker] [--compare] [--json]\n");
         return 1;
     }
-    bool skip_none = false, compare = false, mode_given = false;
+    bool skip_none = false, compare = false, mode_given = false, json = false;
     std::string config_path = "config/honeypot.cfg";
     long long slack_s = 35;
     SourceOptions opt;
@@ -201,6 +279,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--skip-none")) skip_none = true;
         else if (!std::strcmp(argv[i], "--no-tracker")) no_tracker = true;
         else if (!std::strcmp(argv[i], "--compare")) compare = true;
+        else if (!std::strcmp(argv[i], "--json")) json = true;
         else if (!std::strcmp(argv[i], "--config") && i + 1 < argc) config_path = argv[++i];
         else if (!std::strcmp(argv[i], "--slack-s") && i + 1 < argc) slack_s = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--syn-mode") && i + 1 < argc) {
@@ -240,6 +319,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", ra.ok ? rb.error.c_str() : ra.error.c_str());
             return 1;
         }
+        if (json) {
+            std::printf("{\"detector\":%s,\"slack_s\":%lld,\"modes\":{\"immediate\":%s,\"resolved\":%s}}\n",
+                        jstr(probe.name).c_str(), slack_s, json_run(ra, truth, slack, a).c_str(),
+                        json_run(rb, truth, slack, b).c_str());
+            return 0;
+        }
         std::printf("SYN hint modes side by side (%s, slack %lld s)\n\n", probe.name, slack_s);
         std::printf("%-12s %-17s %-7s | %-8s %-9s %-9s | %-8s %-9s %-9s\n", "source", "class", "truth", "immed.", "level", "latency",
                     "resolved", "level", "latency");
@@ -266,6 +351,13 @@ int main(int argc, char** argv) {
     if (!r.ok) {
         std::fprintf(stderr, "%s\n", r.error.c_str());
         return 1;
+    }
+    if (json) {
+        std::printf("{\"detector\":%s,\"slack_s\":%lld,\"modes\":{%s:%s}}\n", jstr(probe.name).c_str(), slack_s,
+                    jstr(opt.use_tracker ? (opt.tracker.syn_resolved ? "resolved" : "immediate") : "stateless").c_str(),
+                    json_run(r, truth, slack, opt).c_str());
+        const Tally jt = tally(r, truth, slack);
+        return (jt.partial == 0 && jt.miss == 0 && jt.fp == 0) ? 0 : 3;
     }
     std::printf("replayed %llu packets -> %llu events (%llu non-IP skipped, %llu malformed, %llu ts clamped); %s; %s%s\n",
                 (unsigned long long)r.stats.packets_read, (unsigned long long)r.stats.events,

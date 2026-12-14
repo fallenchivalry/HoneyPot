@@ -80,8 +80,9 @@ struct EngineConfig {
         e.syn_window_us = secs(c, "core.syn_rate_window_s", sweep_s);
         e.auth_window_us = secs(c, "core.bruteforce_window_s", sweep_s);
         e.port_sweep_distinct = count(c, "core.port_sweep_distinct", 10);
-        // core.syn_rate_per_window is the old name for core.syn_rate_max.
-        e.syn_rate_max = count(c, "core.syn_rate_max", c.get_int("core.syn_rate_per_window", 50));
+        // (The old name core.syn_rate_per_window is no longer read: plan open item, removed when
+        // the evaluation work started so every result uses one key.)
+        e.syn_rate_max = count(c, "core.syn_rate_max", 50);
         e.bruteforce_attempts = count(c, "core.bruteforce_attempts", 5);
         e.score_watch = static_cast<double>(c.get_int("core.score_watch", 30));
         e.score_redirect = static_cast<double>(c.get_int("core.score_redirect", 60));

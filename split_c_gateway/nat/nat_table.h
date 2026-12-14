@@ -3,13 +3,61 @@
 // source address. Pure logic (no sockets), time comes in as an argument.
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/decision.h"
 #include "common/types.h"
 
+#ifdef HP_OWN_DS
+#include "ds/hash_table.h"
+#endif
+
 namespace hp {
 namespace gw {
+
+// The containers seam (README, HP_OWN_DS): the NAT table's two maps run on std::unordered_map by
+// default, or on Split A's hp::core::HashTable (chaining) when built with -DHP_OWN_DS=ON. Both are
+// reached only through these five operations, so nothing else in Split C changes.
+template <typename K, typename V>
+class NatMap {
+public:
+    V& put(const K& k, const V& v) {
+#ifdef HP_OWN_DS
+        m_.insert_or_assign(k, v);
+        return *m_.find(k);
+#else
+        V& slot = m_[k];
+        slot = v;
+        return slot;
+#endif
+    }
+    V* get(const K& k) {
+#ifdef HP_OWN_DS
+        return m_.find(k);
+#else
+        auto it = m_.find(k);
+        return it == m_.end() ? nullptr : &it->second;
+#endif
+    }
+    void erase(const K& k) { m_.erase(k); }
+    std::size_t size() const { return m_.size(); }
+    template <typename F>
+    void for_each(F f) const {  // f(key, value); must not insert or erase
+#ifdef HP_OWN_DS
+        m_.for_each([&](const K& k, const V& v) { f(k, v); });
+#else
+        for (const auto& kv : m_) f(kv.first, kv.second);
+#endif
+    }
+
+private:
+#ifdef HP_OWN_DS
+    core::HashTable<K, V> m_;
+#else
+    std::unordered_map<K, V> m_;
+#endif
+};
 
 enum class Route : std::uint8_t { REAL, DECOY, DROPPED };
 
@@ -59,9 +107,8 @@ public:
     std::size_t sticky_count() const { return sticky_.size(); }
 
 private:
-    // std containers for now; this is the spot to swap in hp::core::HashTable (HP_OWN_DS seam)
-    std::unordered_map<std::uint64_t, NatEntry> entries_;
-    std::unordered_map<std::uint32_t, Decision> sticky_;
+    NatMap<std::uint64_t, NatEntry> entries_;  // std or hp::core::HashTable, see NatMap
+    NatMap<std::uint32_t, Decision> sticky_;
 };
 
 }  // namespace gw

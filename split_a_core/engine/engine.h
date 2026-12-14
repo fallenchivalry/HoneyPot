@@ -70,6 +70,34 @@ struct EngineStats {
     std::size_t tracked_sources = 0;    // filled in by Engine::stats()
 };
 
+// A read-only view of one tracked source (see engine/top_report.h).
+// What the engine did with the most recent event, for debugging and teaching (hp_app --explain).
+// Pure bookkeeping: filling it in never changes a decision. Counters a rule did not look at on this
+// event are -1, so a reader can tell "the rule saw 0" from "the rule did not run".
+struct EvalTrace {
+    enum class Path : std::uint8_t { RULES, STICKY, ACL };
+    // Why the action is lower than the score alone would give (escalation rules, contract doc).
+    enum class Cap : std::uint8_t { NONE, FIRST_OFFENCE_BLOCK, NO_FRESH_OFFENCE, BRUTE_ONLY };
+    Path path = Path::RULES;
+    Cap cap = Cap::NONE;
+    double score_before = 0.0;   // after decay, before this event's rules
+    double score_after = 0.0;
+    std::uint8_t fired = 0;      // bit (1 << Reason) for every rule that fired on this event
+    bool probe = false;          // counted toward the port sweep
+    std::int32_t ports_in_window = -1;  // distinct probed ports in the sweep window, incl. this one
+    std::int32_t syn_in_window = -1;    // SYN-only events in the SYN-rate window, incl. this one
+    std::int32_t auth_in_window = -1;   // failed logins in the brute-force window, incl. this one
+    std::uint8_t strikes = 0;
+    TimeUs ban_until = 0;
+    bool fired_rule(Reason r) const { return (fired >> static_cast<unsigned>(r)) & 1u; }
+};
+
+struct SourceReport {
+    Ipv4 src;
+    double score = 0.0;  // decayed to the time asked for
+    Action action = Action::ALLOW;
+};
+
 template <HashMode Mode = HashMode::Chaining>
 class BasicEngine : public IDetector {
 public:
@@ -83,14 +111,17 @@ public:
     Decision on_event(const Event& e) override {
         ++stats_.events;
         expire(e.ts);
+        eval_ = EvalTrace{};
 
         // Static ACLs come first and need no per-source state. Allow always wins.
         if (allow_.longest_match(e.src.v) != nullptr) {
             ++stats_.acl_allowed;
+            eval_.path = EvalTrace::Path::ACL;
             return finish(acl_decision(e, Action::ALLOW, Reason::ACL_ALLOW));
         }
         if (block_.longest_match(e.src.v) != nullptr) {
             ++stats_.acl_blocked;
+            eval_.path = EvalTrace::Path::ACL;
             return finish(acl_decision(e, Action::BLOCK, Reason::ACL_BLOCK));
         }
 
@@ -109,11 +140,16 @@ public:
                 // a REDIRECT ban (capped) but never score, strike or escalate to BLOCK.
                 if (e.kind == EventKind::AUTH_ATTEMPT && s.ban_action == Action::REDIRECT)
                     note_auth_while_banned(s, e.ts);
+                eval_.path = EvalTrace::Path::STICKY;
+                eval_.score_before = eval_.score_after = s.score;
+                eval_.strikes = s.strikes;
+                eval_.ban_until = s.ban_until;
                 return finish(sticky(s));
             }
             end_ban(s, e.ts);  // defensive: expire() normally already did this
         }
         decay(s, e.ts);
+        eval_.score_before = s.score;
 
         bool fired = false;
         bool other_rule = false;  // did anything besides BRUTE_FORCE fire on this event?
@@ -121,6 +157,7 @@ public:
             s.score += points;
             s.last_reason = r;  // "latest reason": a scanner that then brute-forces shows BRUTE_FORCE
             fired = true;
+            eval_.fired = static_cast<std::uint8_t>(eval_.fired | (1u << static_cast<unsigned>(r)));
             if (r != Reason::BRUTE_FORCE) other_rule = true;
         };
 
@@ -148,6 +185,8 @@ public:
             while (!s.ports.empty() && s.ports.oldest_value() + cfg_.sweep_window_us <= e.ts)
                 s.ports.pop_oldest();
             s.ports.touch(e.dport, e.ts);
+            eval_.probe = true;
+            eval_.ports_in_window = static_cast<std::int32_t>(s.ports.size());
             if (s.ports.size() >= cfg_.port_sweep_distinct) {
                 fire(Reason::PORT_SWEEP, cfg_.points_sweep);
                 s.ports.clear();
@@ -156,6 +195,7 @@ public:
 
         if (!done() && e.hint == ScanHint::SYN_ONLY) {
             s.syn.add(e.ts);
+            eval_.syn_in_window = static_cast<std::int32_t>(s.syn.count(e.ts));
             if (s.syn.count(e.ts) > cfg_.syn_rate_max) {
                 fire(Reason::SYN_RATE, cfg_.points_syn);
                 s.syn.clear();
@@ -166,6 +206,7 @@ public:
         // always counted; the rule only fires if this event has not already reached REDIRECT.
         if (e.kind == EventKind::AUTH_ATTEMPT) {
             s.auth.add(e.ts);
+            eval_.auth_in_window = static_cast<std::int32_t>(s.auth.count(e.ts));
             if (!done() && s.auth.count(e.ts) >= cfg_.bruteforce_attempts) {
                 fire(Reason::BRUTE_FORCE, cfg_.points_brute);
                 ++stats_.brute_force_hits;
@@ -174,12 +215,21 @@ public:
         }
 
         Action act = action_for(s.score);
-        if (act == Action::BLOCK && s.strikes == 0) act = Action::REDIRECT;  // no first-offense BLOCK
-        if (!fired && act > Action::WATCH) act = Action::WATCH;              // bans need a fresh offense
+        if (act == Action::BLOCK && s.strikes == 0) {  // no first-offense BLOCK
+            act = Action::REDIRECT;
+            eval_.cap = EvalTrace::Cap::FIRST_OFFENCE_BLOCK;
+        }
+        if (!fired && act > Action::WATCH) {  // bans need a fresh offense
+            act = Action::WATCH;
+            eval_.cap = EvalTrace::Cap::NO_FRESH_OFFENCE;
+        }
         // Brute force alone keeps the attacker at the decoy: capped at REDIRECT and no strike.
         // It still reaches BLOCK if another rule fires on the same event.
         const bool brute_only = fired && !other_rule;
-        if (brute_only && act > Action::REDIRECT) act = Action::REDIRECT;
+        if (brute_only && act > Action::REDIRECT) {
+            act = Action::REDIRECT;
+            eval_.cap = EvalTrace::Cap::BRUTE_ONLY;
+        }
         if (act >= Action::REDIRECT) start_ban(s, e.ts, act, /*strike=*/!brute_only);
 
         Decision d;
@@ -188,8 +238,14 @@ public:
         d.reason = (act == Action::ALLOW && !fired) ? Reason::NONE : s.last_reason;
         d.score = clamp_score(s.score);
         d.expires = act >= Action::REDIRECT ? s.ban_until : 0;
+        eval_.score_after = s.score;
+        eval_.strikes = s.strikes;
+        eval_.ban_until = s.ban_until;
         return finish(d);
     }
+
+    // The engine's own account of the most recent on_event call (see EvalTrace).
+    const EvalTrace& last_eval() const { return eval_; }
 
     // Housekeeping: end due bans and forget idle sources. on_event already does
     // this up to the event's timestamp, so tick only matters at end of stream or
@@ -224,6 +280,27 @@ public:
         return r;
     }
     std::size_t tracked_sources() const { return table_.size(); }
+
+    // Calls f(const SourceReport&) for every tracked source, in unspecified order, with score and
+    // action as they stand at `now`. Changes nothing (non-const only because the table walk is).
+    template <typename F>
+    void for_each_source(TimeUs now, F f) {
+        table_.for_each([&](SourceState& s) {
+            SourceReport r;
+            r.src = s.src;
+            r.score = s.score;
+            if (s.ban_until > now) {
+                r.action = s.ban_action;  // the score is frozen during a ban
+            } else {
+                const TimeUs from = s.ban_until != 0 ? s.ban_until : s.score_ts;
+                if (now > from)
+                    r.score -= cfg_.decay_per_s * static_cast<double>(now - from) / static_cast<double>(kUsPerSec);
+                r.score = std::max(r.score, 0.0);
+                r.action = r.score >= cfg_.score_watch ? Action::WATCH : Action::ALLOW;  // no ban without a new offence
+            }
+            f(static_cast<const SourceReport&>(r));
+        });
+    }
     // Rough total: source table + both recency lists + expiry heap.
     std::size_t approx_bytes() const {
         return table_.approx_bytes() + recency_.approx_bytes() + banned_.approx_bytes() +
@@ -456,6 +533,7 @@ private:
     PrefixTrie<std::uint8_t> allow_;               // CIDR allowlist (longest-prefix trie)
     PrefixTrie<std::uint8_t> block_;               // CIDR blocklist
     EngineStats stats_;
+    EvalTrace eval_;  // last_eval(): debugging only, never read by the rules
     std::uint32_t next_generation_ = 0;  // wraps after 2^32 bans; a collision would need a stale entry that old
 };
 

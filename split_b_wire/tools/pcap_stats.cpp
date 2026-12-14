@@ -50,7 +50,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: hp_pcap_stats <trace.pcap> [--all]\n");
         return 1;
     }
-    const bool all = argc > 2 && std::strcmp(argv[2], "--all") == 0;
+    bool all = false, json = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--all") == 0) all = true;
+        else if (std::strcmp(argv[i], "--json") == 0) json = true;
+    }
     PcapReader reader;
     if (!reader.open(argv[1])) {
         std::fprintf(stderr, "%s\n", reader.error().c_str());
@@ -154,8 +158,58 @@ int main(int argc, char** argv) {
             default: ++proto["other IP protocol"]; break;
         }
     }
-    if (st != PcapStatus::END) std::printf("WARNING: file ended early: %s\n\n", reader.error().c_str());
+    if (st != PcapStatus::END && !json) std::printf("WARNING: file ended early: %s\n\n", reader.error().c_str());
 
+    if (json) {  // one object for app/console; same numbers as the text report below
+        auto q = [](const std::string& x) {
+            std::string o = "\"";
+            for (char c : x) {
+                if (c == '"' || c == '\\') o += '\\';
+                if (static_cast<unsigned char>(c) >= 0x20) o += c;  // DNS names come from the capture
+            }
+            return o + "\"";
+        };
+        auto obj = [&](const std::map<std::string, std::uint64_t>& m) {
+            std::string o = "{";
+            for (const auto& kv : m) o += (o.size() > 1 ? "," : "") + q(kv.first) + ":" + std::to_string(kv.second);
+            return o + "}";
+        };
+        std::uint64_t synack_only_j = 0;
+        for (const auto& k : synack_flows) synack_only_j += syn_flows.count(k) == 0;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> tt;
+        for (const auto& kv : talkers) tt.emplace_back(kv.second, kv.first);
+        std::sort(tt.rbegin(), tt.rend());
+        std::vector<std::pair<std::uint64_t, std::string>> names;
+        for (const auto& kv : dns_names) names.emplace_back(kv.second, kv.first);
+        std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        std::size_t conflicts_j = 0;
+        for (const auto& kv : arp_macs) conflicts_j += kv.second.size() > 1;
+        std::printf("{\"frames\":%llu,\"duration_s\":%.3f,\"ipv4\":%llu,\"protocols\":%s,\"non_ip\":%s,",
+                    (unsigned long long)frames, frames ? double(last - first) / 1e6 : 0.0, (unsigned long long)ipv4,
+                    obj(proto).c_str(), obj(non_ip).c_str());
+        std::printf("\"malformed\":%zu,\"tso_zero_len\":%llu,\"snap_truncated\":%llu,\"fragments\":%llu,"
+                    "\"bad_ip_checksum\":%llu,\"bad_l4_checksum\":%llu,",
+                    malformed.size(), (unsigned long long)tso, (unsigned long long)snapcut, (unsigned long long)frags,
+                    (unsigned long long)bad_ip_sum, (unsigned long long)bad_l4_sum);
+        std::printf("\"tcp\":{\"opened\":%zu,\"answered\":%zu,\"synack_without_syn\":%llu,\"rst\":%llu},",
+                    syn_flows.size(), answered.size(), (unsigned long long)synack_only_j, (unsigned long long)rst);
+        std::printf("\"dns\":{\"queries\":%llu,\"responses\":%llu,\"nxdomain\":%llu,\"unparseable\":%llu,\"top\":[",
+                    (unsigned long long)dns_queries, (unsigned long long)dns_responses, (unsigned long long)dns_nx,
+                    (unsigned long long)dns_bad);
+        for (std::size_t i = 0; i < names.size() && i < 5; ++i)
+            std::printf("%s[%s,%llu]", i ? "," : "", q(names[i].second).c_str(), (unsigned long long)names[i].first);
+        std::printf("]},\"arp\":{\"requests\":%llu,\"replies\":%llu,\"gratuitous\":%llu,\"malformed\":%llu,\"conflicts\":%zu},",
+                    (unsigned long long)arp_req, (unsigned long long)arp_rep, (unsigned long long)arp_grat,
+                    (unsigned long long)arp_bad, conflicts_j);
+        std::printf("\"top_talkers\":[");
+        for (std::size_t i = 0; i < tt.size() && i < 8; ++i)
+            std::printf("%s[%s,%llu]", i ? "," : "", q(to_string(Ipv4{tt[i].second})).c_str(), (unsigned long long)tt[i].first);
+        std::printf("],\"malformed_frames\":[");
+        for (std::size_t i = 0; i < malformed.size() && i < 50; ++i)
+            std::printf("%s[%llu,%s]", i ? "," : "", (unsigned long long)malformed[i].first, q(malformed[i].second).c_str());
+        std::printf("],\"error\":%s}\n", q(st == PcapStatus::END ? "" : reader.error()).c_str());
+        return 0;
+    }
     std::printf("%s: %llu frames over %.1f s (%s, %s-endian)\n\n", argv[1], (unsigned long long)frames,
                 frames ? double(last - first) / 1e6 : 0.0, reader.nanosecond() ? "ns" : "us",
                 reader.big_endian() ? "big" : "little");

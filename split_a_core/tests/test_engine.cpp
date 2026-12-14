@@ -20,6 +20,8 @@ using hp::core::BasicEngine;
 using hp::core::Engine;
 using hp::core::EngineConfig;
 using hp::core::HashMode;
+using hp::core::EvalTrace;
+using hp::core::AclEntry;
 
 namespace {
 
@@ -293,7 +295,7 @@ HP_TEST(sweep_window_is_independent_of_syn_window) {
     HP_CHECK(d[9].reason == Reason::PORT_SWEEP);
 }
 
-HP_TEST(config_windows_default_to_the_sweep_window_and_old_key_still_works) {
+HP_TEST(config_windows_default_to_the_sweep_window_and_old_key_is_ignored) {
     Config none;
     EngineConfig e = EngineConfig::from_config(none);
     HP_CHECK_EQ(e.sweep_window_us, 10 * S);
@@ -305,7 +307,7 @@ HP_TEST(config_windows_default_to_the_sweep_window_and_old_key_still_works) {
     e = EngineConfig::from_config(old_file);
     HP_CHECK_EQ(e.sweep_window_us, 20 * S);
     HP_CHECK_EQ(e.syn_window_us, 20 * S);  // inherits the sweep window
-    HP_CHECK_EQ(e.syn_rate_max, 70u);      // old key name honored
+    HP_CHECK_EQ(e.syn_rate_max, 50u);      // old key name no longer read: the default applies
 
     Config sep;
     sep.parse("core.port_sweep_window_s = 20\ncore.syn_rate_window_s = 3\n"
@@ -1039,6 +1041,68 @@ HP_TEST(evicted_and_reborn_source_does_not_duplicate_heap_entries) {
     HP_CHECK_EQ(eng.stats().banned_evicted, 2u);
     eng.tick(61 * S + S / 2);  // A's OLD entry (60 s) and B's stale entry (61 s) have surfaced
     HP_CHECK_EQ(eng.pending_expiries(), 2u);  // one entry per live ban (C at 62 s, A at 63 s)
+}
+
+// ---- last_eval(): the debugging trace hp_app --explain writes --------------------------------------
+
+HP_TEST(eval_trace_explains_a_sweep_step_by_step) {
+    Engine eng(test_cfg());
+    for (std::uint16_t p = 1; p <= 20; ++p) {
+        const Decision d = eng.on_event(mk_event(p * S / 10, kScanner, p));
+        const EvalTrace& t = eng.last_eval();
+        HP_CHECK(t.path == EvalTrace::Path::RULES);
+        HP_CHECK(t.probe);
+        HP_CHECK_EQ(t.syn_in_window, -1);   // CONN_OPEN carries no SYN hint: the rule did not run
+        HP_CHECK_EQ(t.auth_in_window, -1);
+        // The sweep list is cleared when the rule fires at port 10, so it counts 1..10 twice.
+        HP_CHECK_EQ(t.ports_in_window, static_cast<std::int32_t>(p <= 10 ? p : p - 10));
+        HP_CHECK_EQ(t.fired_rule(Reason::PORT_SWEEP), p == 10 || p == 20);
+        HP_CHECK_EQ(static_cast<std::uint16_t>(t.score_after), d.score);  // the trace matches the decision
+        if (p == 20) {
+            HP_CHECK(d.action == Action::REDIRECT);
+            HP_CHECK_EQ(t.ban_until, d.expires);
+            HP_CHECK(t.score_before < t.score_after);
+        }
+    }
+    // While banned, nothing is evaluated: the trace says so instead of inventing rule counts.
+    eng.on_event(mk_event(3 * S, kScanner, 99));
+    HP_CHECK(eng.last_eval().path == EvalTrace::Path::STICKY);
+    HP_CHECK_EQ(eng.last_eval().ports_in_window, -1);
+    HP_CHECK_EQ(eng.last_eval().fired, 0);
+}
+
+HP_TEST(eval_trace_names_the_escalation_cap) {
+    Engine eng(test_cfg());
+    // A sweep leaves about 40 points (WATCH); a trap hit then adds 60. That is past the BLOCK
+    // threshold, but a first offence never BLOCKs, and the trace says why the action is lower.
+    for (std::uint16_t p = 1; p <= 10; ++p) eng.on_event(mk_event(p * S / 10, kScanner, p));
+    HP_CHECK(eng.last_eval().fired_rule(Reason::PORT_SWEEP));
+    const Decision d = eng.on_event(mk_event(S + S / 10, kScanner, 2222));
+    const EvalTrace& t = eng.last_eval();
+    HP_CHECK(t.fired_rule(Reason::TRAP_HIT));
+    HP_CHECK(!t.fired_rule(Reason::PORT_SWEEP));  // rules stop once this event reached REDIRECT
+    HP_CHECK(t.score_after >= test_cfg().score_block);
+    HP_CHECK(t.cap == EvalTrace::Cap::FIRST_OFFENCE_BLOCK);
+    HP_CHECK(d.action == Action::REDIRECT);
+    HP_CHECK_EQ(t.strikes, 1);  // the REDIRECT ban this event started is the first strike
+
+    // Five failed logins from a clean source: the fifth fires, and brute force alone stops at REDIRECT.
+    Engine b(test_cfg());
+    for (int i = 1; i <= 5; ++i) {
+        b.on_event(mk_auth(i * S, kBenign));
+        HP_CHECK_EQ(b.last_eval().auth_in_window, i);
+        HP_CHECK_EQ(b.last_eval().fired_rule(Reason::BRUTE_FORCE), i == 5);
+        HP_CHECK(!b.last_eval().probe);  // a login is not a probe
+    }
+}
+
+HP_TEST(eval_trace_marks_acl_decisions) {
+    EngineConfig c = test_cfg();
+    c.acl_allow = {AclEntry{make_ipv4(10, 0, 0, 0).v, 24}};
+    Engine eng(c);
+    eng.on_event(mk_event(S, kScanner, 2222));
+    HP_CHECK(eng.last_eval().path == EvalTrace::Path::ACL);
+    HP_CHECK_EQ(eng.last_eval().fired, 0);
 }
 
 HP_TEST_MAIN()
