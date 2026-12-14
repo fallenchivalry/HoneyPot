@@ -5,8 +5,8 @@ and tests alone; integration is a few lines in `app/main.cpp`.
 
 | Split | Directory | Library | Owner |
 | --- | --- | --- | --- |
-| A: Core (data structures + detection engine) | `split_a_core/` | `hp_core`, namespace `hp::core` | |
-| B: Wire (parsing, pcap, TCP tracking, trace generator) | `split_b_wire/` | `hp_wire`, namespace `hp::wire` | |
+| A: Core (data structures + detection engine) | `split_a_core/` | `hp_core`, namespace `hp::core` | HAMZA AHMED |
+| B: Wire (parsing, pcap, TCP tracking, trace generator) | `split_b_wire/` | `hp_wire`, namespace `hp::wire` | WALI UR REHMAN |
 | C: Gateway (redirection, decoys, dashboard, attack sim) | `split_c_gateway/` | `hp_gateway`, namespace `hp::gw` | UZAIR NADEEM |
 
 What each plan item became, and where the build diverges from the plan: `docs/STATUS.md`.
